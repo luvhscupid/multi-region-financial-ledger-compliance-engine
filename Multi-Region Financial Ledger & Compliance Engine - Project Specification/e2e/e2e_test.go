@@ -103,11 +103,12 @@ func TestDownstreamHang(t *testing.T) {
 	if calls > 8+2+1 {
 		t.Errorf("breaker let %d calls through", calls)
 	}
-	// Left alone, 8 runners would start 8 new calls every 3 s. An open breaker
-	// lets one probe through per cooldown instead.
+	// Without a breaker, 8 runners start 8 new calls every 3 s: 24 by now. With
+	// one: the first 8, the two above, and a probe each time a cooldown ends. The
+	// limit is a total, because the count above may be from before the two.
 	time.Sleep(5 * time.Second)
-	if later := s.outside().Calls["crm"]; later > calls+3 {
-		t.Errorf("breaker is not holding: %d calls grew to %d", calls, later)
+	if later := s.outside().Calls["crm"]; later > 8+2+3 {
+		t.Errorf("breaker is not holding: %d calls", later)
 	}
 	s.faults(`{}`)
 	s.eventually("recovery", func() bool { return s.count(`SELECT count(*) FROM sagas WHERE status = 'COMPLETED'`) == n })
