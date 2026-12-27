@@ -44,7 +44,7 @@ func TestRedisForgetsFinishedEvents(t *testing.T) {
 	settled := s.event("SETTLED", "a1", "p1", "10.00")
 	s.accept(s.event("CREATED", "a1", "p1", "10.00"), settled)
 	s.eventually("posted", func() bool { return s.count(`SELECT count(*) FROM ledger_entries`) == 1 && s.backlog() == 0 })
-	s.within(5*time.Second, "Redis to let go of finished events", func() bool { return len(s.redis.Keys(ctx, "*idem*").Val()) == 0 })
+	s.within(5*time.Second, "Redis to let go of finished events", func() bool { return len(s.redisKeys("*idem*")) == 0 })
 	s.want("late duplicate", s.send(settled), 202)
 	s.within(5*time.Second, "the answer to be cached again", func() bool { return s.send(settled) == 200 })
 	s.want("still one posting", s.count(`SELECT count(*) FROM ledger_entries`), int64(1))
@@ -53,22 +53,24 @@ func TestRedisForgetsFinishedEvents(t *testing.T) {
 // Above 80% of its memory limit, new payments wait and settlements still pass.
 func TestMemoryPressure(t *testing.T) {
 	s := newStack(t)
-	// Ballast, so that a few connections more or less cannot tip the balance.
+	// Ballast, so that a few connections more or less cannot tip the balance. One
+	// full node out of three is enough to hold new payments back.
 	must(t, s.redis.SetRange(ctx, "ballast", 20<<20, "x").Err())
-	var used int64
-	fmt.Sscan(s.redis.InfoMap(ctx, "memory").Val()["Memory"]["used_memory"], &used)
-	old := s.redis.ConfigGet(ctx, "maxmemory").Val()["maxmemory"]
 	defer s.redis.Del(ctx, "ballast")
-	defer s.redis.ConfigSet(ctx, "maxmemory", old)
-	must(t, s.redis.ConfigSet(ctx, "maxmemory", fmt.Sprint(used*115/100)).Err())
+	node, err := s.redis.MasterForKey(ctx, "ballast")
+	must(t, err)
+	var used int64
+	fmt.Sscan(node.InfoMap(ctx, "memory").Item("Memory", "used_memory"), &used)
+	defer node.ConfigSet(ctx, "maxmemory", "0")
 	waiting := s.event("CREATED", "early", "p", "1.00") // no worker runs, so it stays in flight
 	s.accept(waiting)
+	must(t, node.ConfigSet(ctx, "maxmemory", fmt.Sprint(used*115/100)).Err())
 	n := 0
 	created := func() int { n++; return s.send(s.event("CREATED", "a"+strconv.Itoa(n), "p", "1.00")) }
 	s.within(5*time.Second, "new payments to be refused", func() bool { return created() == 429 })
 	s.want("a settlement", s.send(s.event("SETTLED", "b", "p", "1.00")), 202)
 	s.want("a duplicate is no new work", s.send(waiting), 409)
-	must(t, s.redis.ConfigSet(ctx, "maxmemory", old).Err())
+	must(t, node.ConfigSet(ctx, "maxmemory", "0").Err())
 	s.within(5*time.Second, "new payments to be welcome again", func() bool { return created() == 202 })
 }
 

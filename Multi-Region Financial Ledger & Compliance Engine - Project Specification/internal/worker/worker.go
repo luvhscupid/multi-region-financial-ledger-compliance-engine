@@ -54,16 +54,30 @@ func (w *Worker) Run(ctx context.Context) {
 		obs.LockContention.WithLabelValues(strconv.Itoa(p))
 	}
 
+	// Each question to Redis gets little time. One dead node must not keep us from
+	// renewing the leases that live on the others.
+	quick := func(ask func(context.Context)) {
+		ctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+		defer cancel()
+		ask(ctx)
+	}
+	var ok bool
+	var err error
+	live := 0
 	for ctx.Err() == nil {
-		live, err := w.Queue.LiveWorkers(ctx, w.ID)
-		if err == nil {
-			for p, l := range owned {
-				if ok, err := w.Queue.Renew(ctx, p, l.token); err == nil && !ok {
-					slog.Warn("lost partition", "partition", p)
-					drop(p)
-				}
+		quick(func(ctx context.Context) {
+			if n, err := w.Queue.LiveWorkers(ctx, w.ID); err == nil {
+				live = n // if we cannot ask, the last answer has to do
 			}
-			share := (w.Queue.Partitions + live - 1) / max(live, 1)
+		})
+		for p, l := range owned {
+			if quick(func(ctx context.Context) { ok, err = w.Queue.Renew(ctx, p, l.token) }); err == nil && !ok {
+				slog.Warn("lost partition", "partition", p)
+				drop(p)
+			}
+		}
+		if live > 0 {
+			share := (w.Queue.Partitions + live - 1) / live
 			for p := range w.Queue.Partitions {
 				if _, mine := owned[p]; mine || len(owned) >= share {
 					continue
@@ -72,7 +86,7 @@ func (w *Worker) Run(ctx context.Context) {
 				// cannot release a lease that this worker took again since.
 				grants++
 				token := fmt.Sprintf("%s#%d", w.ID, grants)
-				if ok, _ := w.Queue.Acquire(ctx, p, token); ok {
+				if quick(func(ctx context.Context) { ok, _ = w.Queue.Acquire(ctx, p, token) }); ok {
 					pctx, cancel := context.WithCancel(ctx)
 					owned[p] = lease{token, cancel}
 					wg.Add(1)

@@ -212,7 +212,7 @@ func TestHoldExpiresToOperatorQueue(t *testing.T) {
 	s.accept(s.event("SETTLED", "a1", "p1", "10.00"))
 	s.eventually("held", func() bool { return s.count(`SELECT count(*) FROM events WHERE status = 'HELD'`) == 1 })
 	s.want("duplicate of a held event", s.send(s.event("SETTLED", "a1", "p1", "10.00")), 409)
-	key := s.redis.Keys(ctx, "*idem:a1:p1_settled").Val()[0]
+	key := s.redisKeys("*idem:a1:p1_settled")[0]
 	inflight := s.redis.Get(ctx, key).Val()
 	s.eventually("expired", func() bool {
 		return s.count(`SELECT count(*) FROM dlq WHERE queue = 'manual_intervention' AND reason = 'UNRESOLVED_DEPENDENCY'`) == 1
@@ -220,7 +220,7 @@ func TestHoldExpiresToOperatorQueue(t *testing.T) {
 	s.want("no money moved", s.count(`SELECT count(*) FROM ledger_entries`), int64(0))
 	// Pretend the worker died right after moving it, before it updated Redis: the
 	// key still says "in flight". A replay must get through all the same.
-	s.eventually("key released", func() bool { return len(s.redis.Keys(ctx, "*idem*").Val()) == 0 })
+	s.eventually("key released", func() bool { return len(s.redisKeys("*idem*")) == 0 })
 	must(t, s.redis.Set(ctx, key, inflight, 0).Err())
 	// The missing event turns up late. The operator replays the parked one.
 	s.accept(s.event("CREATED", "a1", "p1", "10.00"))
@@ -438,7 +438,7 @@ func TestRedisWiped(t *testing.T) {
 	s.worker()
 	s.accept(s.event("CREATED", "a1", "p1", "10.00"), s.event("SETTLED", "a1", "p1", "10.00"))
 	s.eventually("posted", func() bool { return s.count(`SELECT count(*) FROM ledger_entries`) == 1 && s.backlog() == 0 })
-	must(t, s.redis.FlushDB(ctx).Err())
+	s.wipeRedis()
 	s.want("gateway no longer knows it", s.send(s.event("SETTLED", "a1", "p1", "10.00")), 202)
 	s.eventually("cache rebuilt from PostgreSQL", func() bool { return s.send(s.event("SETTLED", "a1", "p1", "10.00")) == 200 })
 	s.want("still one posting", s.count(`SELECT count(*) FROM ledger_entries`), int64(1))

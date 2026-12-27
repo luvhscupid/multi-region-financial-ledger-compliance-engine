@@ -1,7 +1,7 @@
 // Package queue is the durable buffer: Redis Streams split into partitions.
 //
-// Every key of a partition carries the same {pN} hash tag. In a Redis Cluster
-// that puts them on one node, which is what lets a single Lua script claim the
+// Every key of a partition carries the same {pN} hash tag. The Redis Cluster
+// puts them on one node, which is what lets a single Lua script claim the
 // idempotency key AND publish the message as one atomic step.
 package queue
 
@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -42,7 +43,7 @@ type Limits struct {
 }
 
 type Queue struct {
-	R          redis.UniversalClient
+	R          *redis.ClusterClient
 	Partitions int
 	Limits     Limits
 
@@ -50,6 +51,20 @@ type Queue struct {
 	// much memory Redis needs, and nothing about safety: PostgreSQL remembers
 	// every event for good.
 	DoneTTL time.Duration
+}
+
+// Connect takes one or more nodes: redis://a:6379?addr=b:6379&addr=c:6379. It
+// asks them for the rest of the cluster.
+func Connect(ctx context.Context, url string) (*redis.ClusterClient, error) {
+	opt, err := redis.ParseClusterURL(url)
+	if err != nil {
+		return nil, err
+	}
+	opt.PoolSize = 64
+	opt.ContextTimeoutEnabled = true
+	opt.DialTimeout = 300 * time.Millisecond // a dead node must not hold us up
+	c := redis.NewClusterClient(opt)
+	return c, c.Ping(ctx).Err()
 }
 
 func (q *Queue) Partition(account string) int {
@@ -70,14 +85,19 @@ func (q *Queue) idem(acc, ev string) string {
 //  2. then the limits, which only new work can hit;
 //  3. then claim + publish together. Done as two calls, a crash between them
 //     would leave a key saying "in flight" for a message that does not exist.
-var publishScript = redis.NewScript(`
+const publishScript = `
 local cur = redis.call('GET', KEYS[1])
 if cur then
   local state, hash, result = string.match(cur, '^(%u+)|(%x*)|(.*)$')
   if hash ~= ARGV[1] then return {'MISMATCH', '', 0} end
   -- An operator replay ignores a leftover "in flight" mark. A crash can leave
   -- one behind, and PostgreSQL still stops a second posting.
-  if ARGV[4] ~= 'force' or state ~= 'INFLIGHT' then return {state, result, 0} end
+  if ARGV[4] ~= 'force' or state ~= 'INFLIGHT' then
+    -- "In flight" is a promise too. This small write puts the answer behind the
+    -- original message, so waiting for its copy also waits for that one.
+    if state == 'INFLIGHT' then redis.call('EXPIRE', KEYS[1], ARGV[9]) end
+    return {state, result, 0}
+  end
 end
 if ARGV[4] ~= 'force' then
   local depth = redis.call('XLEN', KEYS[2])
@@ -95,7 +115,7 @@ if ARGV[4] ~= 'force' then
 end
 redis.call('SET', KEYS[1], 'INFLIGHT|' .. ARGV[1] .. '|', 'EX', ARGV[9])
 redis.call('XADD', KEYS[2], '*', 'body', ARGV[2], 'traceparent', ARGV[3])
-return {'ACCEPTED', '', 0}`)
+return {'ACCEPTED', '', 0}`
 
 type PublishResult struct {
 	Verdict Verdict
@@ -111,23 +131,84 @@ const (
 	Force  = "force"  // operator replay: skips the limits, not the check for finished work
 )
 
+// ErrNotCopied means that the message is on one node only, or that its node
+// could not be asked. Either way it is too early to promise anything.
+var ErrNotCopied = errors.New("no second node has confirmed the message")
+
+// A caller waits at most this long. A failover takes longer, so it gets a 503
+// and tries again.
+const (
+	publishTimeout = time.Second
+	copyTimeout    = 400 * time.Millisecond
+)
+
+// Publish claims and stores one event.
+//
+// Redis answers when its own disk has the write, and copies it to the replica a
+// moment later. If the node dies in that moment, the replica takes over without
+// the message. So we WAIT until the replica has it, and only then say yes. There
+// is one replica per node: the one that confirmed is the one that takes over.
 func (q *Queue) Publish(ctx context.Context, ev event.Event, body []byte, traceparent, priority string) (PublishResult, error) {
 	p := q.Partition(ev.AccountID)
-	v, err := publishScript.Run(ctx, q.R,
-		[]string{q.idem(ev.AccountID, ev.EventID), stream(p), fmt.Sprintf("{p%d}:rate:%s", p, ev.AccountID)},
-		ev.Fingerprint(), body, traceparent, priority, q.Limits.Soft, q.Limits.Hard,
-		q.Limits.Rate, q.Limits.Burst, int(inFlightTTL.Seconds())).Slice()
+	key := q.idem(ev.AccountID, ev.EventID)
+	args := []any{ev.Fingerprint(), body, traceparent, priority, q.Limits.Soft, q.Limits.Hard,
+		q.Limits.Rate, q.Limits.Burst, int(inFlightTTL.Seconds())}
+	keys := []string{key, stream(p), fmt.Sprintf("{p%d}:rate:%s", p, ev.AccountID)}
+
+	var v []any
+	copies, err := q.durable(ctx, key, func(pipe redis.Pipeliner) func() error {
+		cmd := pipe.Eval(ctx, publishScript, keys, args...)
+		return func() (err error) { v, err = cmd.Slice(); return err }
+	})
 	if err != nil {
 		return PublishResult{}, err
 	}
-	return PublishResult{Verdict(v[0].(string)), v[1].(string), v[2].(int64)}, nil
+	res := PublishResult{Verdict(v[0].(string)), v[1].(string), v[2].(int64)}
+	if copies < 1 && (res.Verdict == Accepted || res.Verdict == InFlight) {
+		return PublishResult{}, ErrNotCopied
+	}
+	return res, nil
+}
+
+// durable sends one write and a WAIT over the same connection, since WAIT only
+// counts writes of its own connection. It returns how many replicas have it.
+func (q *Queue) durable(ctx context.Context, key string, write func(redis.Pipeliner) func() error) (int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, publishTimeout)
+	defer cancel()
+	for {
+		node, err := q.R.MasterForKey(ctx, key)
+		if err == nil {
+			pipe := node.Pipeline()
+			result := write(pipe)
+			copies := pipe.Do(ctx, "WAIT", 1, copyTimeout.Milliseconds())
+			pipe.Exec(ctx)
+			if err = result(); err == nil {
+				n, _ := copies.Int64() // no answer counts as no copy
+				return n, nil
+			}
+		}
+		// A moved slot or a dead node: learn the new layout and try again. If the
+		// first try did arrive, the second finds its "in flight" mark.
+		q.R.ReloadState(ctx)
+		select {
+		case <-ctx.Done():
+			return 0, err
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }
 
 // Poison parks a signed but unusable payload for the DLQ. The gateway never
 // talks to PostgreSQL, so a worker moves it from here into the DLQ table.
 func (q *Queue) Poison(ctx context.Context, body []byte, code, detail, traceparent string) error {
-	return q.R.XAdd(ctx, &redis.XAddArgs{Stream: poisonKey, MaxLen: 100_000, Approx: true,
-		Values: []any{"body", body, "code", code, "detail", detail, "traceparent", traceparent}}).Err()
+	copies, err := q.durable(ctx, poisonKey, func(pipe redis.Pipeliner) func() error {
+		return pipe.XAdd(ctx, &redis.XAddArgs{Stream: poisonKey, MaxLen: 100_000, Approx: true,
+			Values: []any{"body", body, "code", code, "detail", detail, "traceparent", traceparent}}).Err
+	})
+	if err == nil && copies < 1 {
+		err = ErrNotCopied
+	}
+	return err
 }
 
 // ---- consuming -----------------------------------------------------------
@@ -280,14 +361,21 @@ func (q *Queue) Depths(ctx context.Context) (depth, drained []int64, err error) 
 	return depth, drained, nil
 }
 
-// MemoryPressure reports whether Redis is above 80% of its configured limit.
+// MemoryPressure reports whether any master is above 80% of its limit.
 func (q *Queue) MemoryPressure(ctx context.Context) bool {
-	m, err := q.R.InfoMap(ctx, "memory").Result()
-	if err != nil {
-		return false
-	}
-	var used, limit float64
-	fmt.Sscan(m["Memory"]["used_memory"], &used)
-	fmt.Sscan(m["Memory"]["maxmemory"], &limit)
-	return limit > 0 && used/limit > 0.8
+	var high atomic.Bool
+	q.R.ForEachMaster(ctx, func(ctx context.Context, node *redis.Client) error {
+		m, err := node.InfoMap(ctx, "memory").Result()
+		if err != nil {
+			return err
+		}
+		var used, limit float64
+		fmt.Sscan(m["Memory"]["used_memory"], &used)
+		fmt.Sscan(m["Memory"]["maxmemory"], &limit)
+		if limit > 0 && used/limit > 0.8 {
+			high.Store(true)
+		}
+		return nil
+	})
+	return high.Load()
 }

@@ -19,6 +19,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -27,6 +29,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"ledger/internal/fakes"
+	"ledger/internal/queue"
 	"ledger/internal/store"
 )
 
@@ -60,7 +63,7 @@ type stack struct {
 	dbName   string
 	admin    *pgx.Conn
 	store    *store.Store
-	redis    *redis.Client
+	redis    *redis.ClusterClient
 	gateway  string
 	fakes    string
 	run      string // makes IDs unique
@@ -99,10 +102,10 @@ func newStack(t *testing.T, env ...string) *stack {
 	cfg := admin.Config()
 	dbURL := fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=disable", cfg.User, cfg.Password, cfg.Host, cfg.Port, s.dbName)
 
-	opt, err := redis.ParseURL(os.Getenv("TEST_REDIS_URL"))
+	s.redis, err = queue.Connect(ctx, os.Getenv("TEST_REDIS_URL"))
 	must(t, err)
-	s.redis = redis.NewClient(opt)
-	must(t, s.redis.FlushDB(ctx).Err())
+	s.redisReady()
+	s.wipeRedis()
 
 	gw, fk := freeAddr(), freeAddr()
 	s.gateway, s.fakes = "http://"+gw, "http://"+fk
@@ -134,6 +137,43 @@ func newStack(t *testing.T, env ...string) *stack {
 		s.redis.Close()
 	})
 	return s
+}
+
+// redisReady waits until three masters each have a connected copy. A test before
+// this one may have crashed a node.
+func (s *stack) redisReady() {
+	s.t.Helper()
+	s.eventually("a whole Redis Cluster", func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		var whole atomic.Int32
+		s.redis.ReloadState(ctx)
+		s.redis.ForEachMaster(ctx, func(ctx context.Context, n *redis.Client) error {
+			if n.InfoMap(ctx, "replication").Item("Replication", "connected_slaves") == "1" &&
+				strings.Contains(n.ClusterInfo(ctx).Val(), "cluster_state:ok") {
+				whole.Add(1)
+			}
+			return nil
+		})
+		return whole.Load() == 3
+	})
+}
+
+func (s *stack) wipeRedis() {
+	s.t.Helper()
+	must(s.t, s.redis.ForEachMaster(context.Background(), func(ctx context.Context, n *redis.Client) error { return n.FlushDB(ctx).Err() }))
+}
+
+// redisKeys searches all masters; KEYS sent to one node sees only its own.
+func (s *stack) redisKeys(pattern string) (keys []string) {
+	var mu sync.Mutex
+	s.redis.ForEachMaster(context.Background(), func(ctx context.Context, n *redis.Client) error {
+		mu.Lock()
+		defer mu.Unlock()
+		keys = append(keys, n.Keys(ctx, pattern).Val()...)
+		return nil
+	})
+	return keys
 }
 
 func (s *stack) start(service string, env ...string) *proc {

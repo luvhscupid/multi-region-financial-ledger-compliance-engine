@@ -19,8 +19,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/redis/go-redis/v9"
-
 	"ledger/internal/fakes"
 	"ledger/internal/gateway"
 	"ledger/internal/obs"
@@ -103,14 +101,11 @@ func main() {
 }
 
 func openQueue(ctx context.Context) *queue.Queue {
-	opt, err := redis.ParseURL(env("REDIS_URL", "redis://localhost:6379/0"))
+	r, err := queue.Connect(ctx, env("REDIS_URL", "redis://localhost:6379"))
 	check(err)
-	opt.PoolSize = 64
-	q := &queue.Queue{R: redis.NewClient(opt), DoneTTL: envDur("DONE_TTL", "10m"), Partitions: envInt("PARTITIONS", 16), Limits: queue.Limits{
+	return &queue.Queue{R: r, DoneTTL: envDur("DONE_TTL", "10m"), Partitions: envInt("PARTITIONS", 16), Limits: queue.Limits{
 		Soft: int64(envInt("BACKLOG_SOFT", 2000)), Hard: int64(envInt("BACKLOG_HARD", 10000)),
 		Rate: float64(envInt("ACCOUNT_RATE", 100)), Burst: float64(envInt("ACCOUNT_BURST", 200))}}
-	check(q.R.Ping(ctx).Err())
-	return q
 }
 
 func openStore(ctx context.Context) *store.Store {

@@ -7,7 +7,7 @@ x-app: &app
   restart: on-failure
   environment: &env
     DATABASE_URL: postgres://ledger:ledger@postgres:5432/ledger?sslmode=disable
-    REDIS_URL: redis://redis:6379/0
+    REDIS_URL: redis://redis-1:6379?addr=redis-2:6379&addr=redis-3:6379
     DOWNSTREAM_URL: http://fakes:8090
     GATEWAY_URL: http://gateway:8080
     S3_URL: http://localstack:4566
@@ -16,7 +16,12 @@ x-app: &app
     PROVIDER_SECRETS: acmepay=local-demo-secret   # demo value, not a real secret
   depends_on:
     postgres: { condition: service_healthy }
-    redis: { condition: service_healthy }
+    redis-1: { condition: service_healthy } # healthy only once the cluster is built
+
+x-redis: &redis
+  image: redis:7-alpine
+  volumes: ["./ops/redis:/ops:ro", "/data"]
+  healthcheck: { test: ["CMD", "sh", "/ops/ready.sh"], interval: 2s, retries: 30 }
 
 services:
   gateway:
@@ -52,13 +57,32 @@ services:
     volumes: ["pgdata:/var/lib/postgresql/data"]
     healthcheck: { test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "ledger"], interval: 2s, retries: 30 }
 
-  redis:
-    image: redis:7-alpine
-    # always: a 202 is a promise, so the write must be on disk before we answer.
-    # noeviction: a full buffer must refuse new work, not forget old work.
-    command: redis-server --appendonly yes --appendfsync always --maxmemory 512mb --maxmemory-policy noeviction
-    volumes: ["redisdata:/data"]
-    healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 2s, retries: 30 }
+  # Three masters, each with one copy on another node. If a master dies, its copy
+  # takes over. Fixed addresses, because nodes find each other again by address.
+  redis-1:
+    <<: *redis
+    command: sh /ops/node.sh 6379 172.30.77.11 "172.30.77.11:6379 172.30.77.12:6379 172.30.77.13:6379 172.30.77.14:6379 172.30.77.15:6379 172.30.77.16:6379"
+    networks: { default: { ipv4_address: 172.30.77.11 } }
+  redis-2:
+    <<: *redis
+    command: sh /ops/node.sh 6379 172.30.77.12
+    networks: { default: { ipv4_address: 172.30.77.12 } }
+  redis-3:
+    <<: *redis
+    command: sh /ops/node.sh 6379 172.30.77.13
+    networks: { default: { ipv4_address: 172.30.77.13 } }
+  redis-4:
+    <<: *redis
+    command: sh /ops/node.sh 6379 172.30.77.14
+    networks: { default: { ipv4_address: 172.30.77.14 } }
+  redis-5:
+    <<: *redis
+    command: sh /ops/node.sh 6379 172.30.77.15
+    networks: { default: { ipv4_address: 172.30.77.15 } }
+  redis-6:
+    <<: *redis
+    command: sh /ops/node.sh 6379 172.30.77.16
+    networks: { default: { ipv4_address: 172.30.77.16 } }
 
   prometheus:
     image: prom/prometheus:v3.5.0
@@ -94,7 +118,7 @@ services:
     command: go test ./... -count=1 -v
     environment:
       TEST_DATABASE_URL: postgres://ledger:ledger@postgres:5432/ledger?sslmode=disable
-      TEST_REDIS_URL: redis://redis-tests:6379/0
+      TEST_REDIS_URL: redis://redis-tests:7001?addr=redis-tests:7002&addr=redis-tests:7003
       TEST_S3_URL: http://localstack:4566
       LIVE_GATEWAY_URL: http://gateway:8080 # for live_test.go, which looks at the running system
       GRAFANA_URL: http://grafana:3000
@@ -104,10 +128,12 @@ services:
       redis-tests: { condition: service_healthy }
       localstack: { condition: service_healthy }
 
-  redis-tests: # the suite wipes Redis and lowers its memory limit
+  redis-tests: # a cluster of its own: the suite wipes it and crashes its nodes
     image: redis:7-alpine
-    command: redis-server --appendonly yes --appendfsync always --maxmemory-policy noeviction
+    command: sh /ops/test-cluster.sh
+    volumes: ["./ops/redis:/ops:ro"]
     profiles: [tools]
-    healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 2s, retries: 30 }
+    healthcheck: { test: ["CMD", "sh", "/ops/ready.sh", "7001"], interval: 2s, retries: 30 }
 
-volumes: { pgdata: {}, redisdata: {} }
+networks: { default: { ipam: { config: [{ subnet: 172.30.77.0/24 }] } } }
+volumes: { pgdata: {} }
