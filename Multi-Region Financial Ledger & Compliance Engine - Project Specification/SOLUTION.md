@@ -69,9 +69,9 @@ Because PostgreSQL remembers every event for good, Redis only needs enough to an
 | "In flight" mark | The event is finished | A duplicate gets 202 instead of 409, and the worker drops it |
 | Cached answer of a finished event | **10 minutes** (`DONE_TTL`) | A duplicate gets 202 instead of 200, and the worker drops it |
 
-The 10 minutes is a memory setting, not a safety setting. Most repeats arrive within seconds or minutes. A later one costs one database lookup and nothing else.
+The 10 minutes is a memory setting, not a safety setting. Providers may retry for hours or days. A repeat after the 10 minutes costs one database lookup and nothing else.
 
-It also sets the limit. A finished event takes about 380 bytes for those 10 minutes, and new payments are refused once Redis passes 80% of its 512 MB. That allows roughly **1,800 finished events per second, without end**, which is about twice what the workers here can do. The first version kept answers for 24 hours. At full speed it would have refused new payments after about 21 minutes.
+It also sets the limit. In a 14-minute run at 500 events/s, Redis stopped growing at **121 MB** and then shrank as old answers expired. New payments are refused above 80% of its 512 MB, so the same arithmetic gives room for roughly **1,600 events/s without end**, well above what the workers here can do. That second number is calculated, not measured. The first version kept answers for 24 hours. At full speed it would have refused new payments after about 21 minutes.
 
 ### Order comes from meaning, not from a sequence number
 
