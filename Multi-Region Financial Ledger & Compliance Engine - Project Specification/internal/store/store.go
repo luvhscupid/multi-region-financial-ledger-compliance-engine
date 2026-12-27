@@ -3,8 +3,10 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	_ "embed"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"time"
 
@@ -39,14 +41,22 @@ func Open(ctx context.Context, url string, holdTTL time.Duration) (*Store, error
 	return &Store{DB: db, HoldTTL: holdTTL}, db.Ping(ctx)
 }
 
-// Migrate applies the schema. The advisory lock makes workers that start
-// together take turns.
+// Migrate applies the schema, unless it is already there. The advisory lock makes
+// workers that start together take turns. The check comes first because even a
+// CREATE ... IF NOT EXISTS takes table locks, and those can deadlock with the
+// transactions of workers that are already busy.
 func (s *Store) Migrate(ctx context.Context) error {
+	version := fmt.Sprintf("%x", sha256.Sum256([]byte(schema)))
 	return pgx.BeginTxFunc(ctx, s.DB, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(4242)`); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, schema)
+		var applied string
+		err := tx.QueryRow(ctx, `SELECT coalesce(obj_description(to_regclass('events')), '')`).Scan(&applied)
+		if err != nil || applied == version {
+			return err
+		}
+		_, err = tx.Exec(ctx, schema+`; COMMENT ON TABLE events IS '`+version+`'`)
 		return err
 	})
 }

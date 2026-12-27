@@ -471,3 +471,41 @@ func TestLostStorageAnswer(t *testing.T) {
 	_, list := s.s3("GET", "?list-type=2")
 	s.want("files in storage", strings.Count(list, "<Key>"), 1)
 }
+
+// Workers come and go while others are busy. A new one must find the tables as
+// they are, and not fight the running transactions over them.
+func TestWorkersStartUnderLoad(t *testing.T) {
+	s := newStack(t, "ACCOUNT_RATE=100000", "ACCOUNT_BURST=100000")
+	s.worker()
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for g := range 10 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+					id := fmt.Sprintf("%d_%d", g, i)
+					s.accept(s.event("CREATED", "a"+id, "p"+id, "1.00"), s.event("SETTLED", "a"+id, "p"+id, "1.00"))
+				}
+			}
+		}()
+	}
+	var started []*proc
+	for range 12 {
+		started = append(started, s.worker())
+		time.Sleep(250 * time.Millisecond)
+	}
+	close(stop)
+	wg.Wait()
+	for i, w := range started {
+		select {
+		case <-w.done:
+			t.Errorf("worker %d stopped: %s", i+2, w.log)
+		default:
+		}
+	}
+}
