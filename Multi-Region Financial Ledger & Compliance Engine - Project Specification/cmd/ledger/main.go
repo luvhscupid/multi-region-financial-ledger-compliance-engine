@@ -65,6 +65,13 @@ func main() {
 	}
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level})).With("service", os.Args[1]))
 
+	ratio, err := strconv.ParseFloat(env("TRACE_RATIO", "1"), 64)
+	check(err)
+	if os.Args[1] == "demo" || os.Args[1] == "send" {
+		ratio = 1 // someone is looking
+	}
+	defer obs.StartTracing(ctx, os.Args[1], ratio)()
+
 	switch args := os.Args[2:]; os.Args[1] {
 	case "gateway":
 		runGateway(ctx)

@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	"ledger/internal/event"
 	"ledger/internal/obs"
@@ -137,7 +139,11 @@ func (w *Worker) consume(ctx context.Context, p int) {
 
 // handle returns nil once the message is settled one way or another. Any error
 // means "try again".
-func (w *Worker) handle(ctx context.Context, p int, m queue.Message) error {
+func (w *Worker) handle(ctx context.Context, p int, m queue.Message) (failed error) {
+	// The gap between this span and the one before it is the time in the buffer.
+	ctx, span := obs.Start(ctx, m.Traceparent, "worker: handle event", trace.SpanKindConsumer, attribute.Int("partition", p))
+	defer func() { span.Finish(failed) }()
+
 	ev, err := event.Parse(m.Body)
 	if err != nil { // the gateway checks this, but the buffer is not a trust boundary
 		return w.bury(ctx, p, m, nil, "INVALID_IN_BUFFER", err.Error(), "")
@@ -176,6 +182,7 @@ func (w *Worker) handle(ctx context.Context, p int, m queue.Message) error {
 			label = "DUPLICATE"
 		}
 		obs.Events.WithLabelValues(label).Inc()
+		span.AddEvent(label, trace.WithAttributes(attribute.String("event.type", o.Event.Type)))
 		slog.Debug("event", "outcome", label, "event_id", o.Event.EventID, "account_id", o.Event.AccountID, "trace_id", obs.TraceID(m.Traceparent))
 	}
 	return w.Queue.Finish(ctx, p, m.ID)
@@ -189,7 +196,9 @@ func (w *Worker) apply(ctx context.Context, p int, ev event.Event, m queue.Messa
 			stack, err = string(debug.Stack()), fmt.Errorf("panic: %v", r)
 		}
 	}()
-	outs, err = w.Store.Apply(ctx, strconv.Itoa(p), ev, m.Body, obs.ChildSpan(m.Traceparent))
+	ctx, span := obs.Start(ctx, "", "postgres: ledger transaction", trace.SpanKindClient)
+	defer func() { span.Finish(err) }()
+	outs, err = w.Store.Apply(ctx, strconv.Itoa(p), ev, m.Body, span.Traceparent())
 	return outs, "", err
 }
 

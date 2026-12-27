@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.opentelemetry.io/otel/trace"
 
 	"ledger/internal/obs"
 )
@@ -63,6 +64,7 @@ func (s *Store) Serializable(ctx context.Context, partition string, fn func(pgx.
 			return err
 		}
 		obs.LockContention.WithLabelValues(partition).Inc()
+		trace.SpanFromContext(ctx).AddEvent("conflict with another transaction, trying again")
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

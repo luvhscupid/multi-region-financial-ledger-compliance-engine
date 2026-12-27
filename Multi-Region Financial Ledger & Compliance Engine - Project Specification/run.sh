@@ -6,7 +6,7 @@ up() { docker compose up -d --build --wait; }
 cli() { docker compose run --rm --no-deps -T cli "$@"; }
 
 case "${1:-help}" in
-  up)    up; echo "gateway http://localhost:8080   dashboard http://localhost:3000" ;;
+  up)    up; echo "gateway http://localhost:8080   dashboard http://localhost:3000   traces http://localhost:16686" ;;
   demo)  up; cli demo ;;
   test)  up; docker compose run --rm --build tests ;;
   bench) up; shift; cli bench "$@" ;;

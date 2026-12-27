@@ -17,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
+
 	"ledger/internal/event"
 	"ledger/internal/gateway"
 	"ledger/internal/obs"
@@ -44,7 +46,7 @@ func replay(ctx context.Context, s *store.Store, q *queue.Queue, id int64, opera
 		if err != nil {
 			return fmt.Errorf("still not valid (%w); pass a corrected file with -payload", err)
 		}
-		res, err := q.Publish(ctx, ev, body, obs.ChildSpan(item.Traceparent), queue.Force)
+		res, err := q.Publish(ctx, ev, body, item.Traceparent, queue.Force)
 		if err != nil {
 			return err
 		}
@@ -59,6 +61,7 @@ type client struct {
 	url, provider string
 	secret        []byte
 	http          *http.Client
+	lastTrace     string
 }
 
 func newClient() *client {
@@ -67,12 +70,16 @@ func newClient() *client {
 }
 
 func (c *client) post(ctx context.Context, body []byte) (int, string, error) {
+	ctx, span := obs.Start(ctx, "", "provider: send webhook", trace.SpanKindClient)
+	defer span.Finish(nil)
+	c.lastTrace = obs.TraceID(span.Traceparent())
 	ts := strconv.FormatInt(time.Now().Unix(), 10)
 	req, err := http.NewRequestWithContext(ctx, "POST", c.url+"/v1/webhooks", bytes.NewReader(body))
 	if err != nil {
 		return 0, "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("traceparent", span.Traceparent())
 	req.Header.Set("X-Provider", c.provider)
 	req.Header.Set("X-Signature-Timestamp", ts)
 	req.Header.Set("X-Signature", gateway.Sign(c.secret, ts, body))
@@ -98,9 +105,11 @@ func runSend(ctx context.Context, args []string) {
 	fs.Parse(args)
 	b, err := os.ReadFile(*file)
 	check(err)
-	code, res, err := newClient().post(ctx, b)
+	c := newClient()
+	code, res, err := c.post(ctx, b)
 	check(err)
 	fmt.Println(code, res)
+	fmt.Println("trace: http://localhost:16686/trace/" + c.lastTrace)
 }
 
 // runDemo tells the story of the system in six short scenes.
@@ -146,11 +155,14 @@ func runDemo(ctx context.Context) {
 	show(`SELECT 'held until ' || to_char(hold_expires_at, 'HH24:MI:SS') FROM events WHERE account_id = $1`, acc)
 
 	scene(2, "The missing event arrives. Both are applied in the right order, in one transaction.")
+	late := c.lastTrace
 	send("PAYMENT_CREATED (US bill, DE IP)", body("c1"+run, acc, "p1"+run, event.Created, "119.00", "US", "198.51.100.7"))
 	waitFor(`SELECT count(*) = 2 FROM events WHERE account_id = $1 AND status = 'APPLIED'`, acc)
 	show(`SELECT direction, amount, currency, ledger_account FROM journal_postings p JOIN ledger_entries e ON e.id = p.ledger_entry_id WHERE account_id = $1 ORDER BY p.id`, acc)
 	fmt.Println("      billing and IP country differ, so the higher rate applies and the audit log has it:")
 	show(`SELECT record FROM compliance_audit WHERE account_id = $1`, acc)
+
+	fmt.Println("      follow the settlement step by step: http://localhost:16686/trace/" + late)
 
 	scene(3, "The provider sends the same settlement again. Same answer, no second posting.")
 	send("PAYMENT_SETTLED (duplicate)", body("s1"+run, acc, "p1"+run, event.Settled, "119.00", "", ""))
@@ -215,7 +227,8 @@ func runBench(ctx context.Context, args []string) {
 			}
 			b := body(fmt.Sprintf("b%s-%d-%s", run, n, typ[8:9]), fmt.Sprintf("bench%d", n%*accounts),
 				fmt.Sprintf("b%s-%d", run, n), typ, "10.00", "DE", "198.51.100.7")
-			code, _, err := c.post(ctx, b)
+			one := *c
+			code, _, err := one.post(ctx, b)
 			if err != nil {
 				code = 0
 			}

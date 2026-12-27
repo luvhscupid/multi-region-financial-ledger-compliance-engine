@@ -11,6 +11,8 @@ x-app: &app
     DOWNSTREAM_URL: http://fakes:8090
     GATEWAY_URL: http://gateway:8080
     S3_URL: http://localstack:4566
+    OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+    TRACE_RATIO: "0.1" # record 1 in 10; demo and send always record theirs
     PROVIDER_SECRETS: acmepay=local-demo-secret   # demo value, not a real secret
   depends_on:
     postgres: { condition: service_healthy }
@@ -75,6 +77,12 @@ services:
     volumes: ["./ops/grafana/provisioning:/etc/grafana/provisioning:ro", "./ops/grafana/dashboards:/etc/grafana/dashboards:ro"]
     healthcheck: { test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"], interval: 2s, retries: 30 }
 
+  jaeger: # http://localhost:16686 shows one payment's way through every step
+    image: jaegertracing/jaeger:2.10.0
+    command: ["--config", "/etc/jaeger/config.yml"]
+    volumes: ["./ops/jaeger.yml:/etc/jaeger/config.yml:ro"]
+    ports: ["127.0.0.1:16686:16686"]
+
   cli: # demo, bench, dlq, verify, send
     <<: *app
     restart: "no"
@@ -90,6 +98,7 @@ services:
       TEST_S3_URL: http://localstack:4566
       LIVE_GATEWAY_URL: http://gateway:8080 # for live_test.go, which looks at the running system
       GRAFANA_URL: http://grafana:3000
+      JAEGER_URL: http://jaeger:16686
     depends_on:
       postgres: { condition: service_healthy }
       redis-tests: { condition: service_healthy }

@@ -1,11 +1,8 @@
-// Package obs holds the metrics and the trace-context helpers.
+// Package obs holds the metrics and the tracing.
 package obs
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"net/http"
-	"regexp"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -42,28 +39,3 @@ var (
 )
 
 func MetricsHandler() http.Handler { return promhttp.Handler() }
-
-// W3C trace context: 00-<32 hex trace id>-<16 hex span id>-<flags>
-var tpRe = regexp.MustCompile(`^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$`)
-
-func randHex(n int) string {
-	b := make([]byte, n)
-	rand.Read(b)
-	return hex.EncodeToString(b)
-}
-
-// ChildSpan keeps the caller's trace ID and mints a new span ID. With no valid
-// parent it starts a new trace.
-func ChildSpan(parent string) string {
-	if m := tpRe.FindStringSubmatch(parent); m != nil {
-		return "00-" + m[1] + "-" + randHex(8) + "-" + m[3]
-	}
-	return "00-" + randHex(16) + "-" + randHex(8) + "-01"
-}
-
-func TraceID(tp string) string {
-	if m := tpRe.FindStringSubmatch(tp); m != nil {
-		return m[1]
-	}
-	return ""
-}

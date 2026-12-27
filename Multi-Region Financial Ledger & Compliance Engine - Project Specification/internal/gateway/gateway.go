@@ -20,6 +20,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"ledger/internal/event"
 	"ledger/internal/obs"
 	"ledger/internal/queue"
@@ -78,8 +81,11 @@ func problem(code int, name, detail string) reply {
 
 func (g *Gateway) Webhook(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	tp := obs.ChildSpan(r.Header.Get("traceparent"))
-	rep := g.handle(w, r, tp)
+	ctx, span := obs.Start(r.Context(), r.Header.Get("traceparent"), "gateway: webhook", trace.SpanKindServer)
+	tp := span.Traceparent()
+	rep := g.handle(w, r.WithContext(ctx), tp)
+	span.SetAttributes(attribute.Int("http.response.status_code", rep.code))
+	defer span.Finish(nil)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("traceparent", tp)
 	if rep.retryAfter > 0 {
@@ -133,7 +139,10 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request, tp string) repl
 			priority = queue.Refuse
 		}
 	}
-	res, err := g.Queue.Publish(r.Context(), ev, body, tp, priority)
+	ctx, span := obs.Start(r.Context(), "", "redis: claim and store", trace.SpanKindProducer, attribute.String("event.type", ev.Type))
+	res, err := g.Queue.Publish(ctx, ev, body, span.Traceparent(), priority)
+	span.SetAttributes(attribute.String("verdict", string(res.Verdict)))
+	span.Finish(err)
 	if err != nil {
 		// Not buffered means not accepted. A 202 here would be a lie that
 		// loses a payment.

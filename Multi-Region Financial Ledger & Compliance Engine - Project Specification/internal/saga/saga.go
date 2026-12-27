@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	"ledger/internal/event"
 	"ledger/internal/obs"
@@ -87,11 +89,11 @@ func (r *Runner) advance(ctx context.Context, g store.Saga) {
 		// A timeout does not say whether the file was stored. That is fine: the
 		// name and every byte come from the ledger, so a repeat puts the same file
 		// in the same place. There can be no second receipt and no other version.
-		err = r.objects.Do(func() error {
-			return r.storage.Put(ctx, g.AccountID+"/"+g.PaymentID+".pdf", "application/pdf", pdf, obs.ChildSpan(g.Traceparent))
+		err = r.step(ctx, r.objects, "receipt", g, func(ctx context.Context, traceparent string) error {
+			return r.storage.Put(ctx, g.AccountID+"/"+g.PaymentID+".pdf", "application/pdf", pdf, traceparent)
 		})
 	case stepNotify:
-		err = r.json(ctx, r.notify, "POST", "/notify", map[string]any{"account_id": g.AccountID, "payment_id": g.PaymentID}, g,
+		err = r.json(ctx, r.notify, "notification", "POST", "/notify", map[string]any{"account_id": g.AccountID, "payment_id": g.PaymentID}, g,
 			fmt.Sprintf("saga-%d-notify", g.ID)) // the same on every replay: one e-mail, ever
 	}
 
@@ -146,7 +148,7 @@ func (r *Runner) compensate(ctx context.Context, g store.Saga) {
 	err, next := r.syncCRM(ctx, g), "CLOSED"
 	if g.Status == "COMPENSATING" { // when CLOSING, a person already knows
 		next = "COMPENSATED"
-		err = errors.Join(err, r.json(ctx, r.oncall, "POST", "/alerts", map[string]any{"payment_id": g.PaymentID, "error": g.LastError}, g,
+		err = errors.Join(err, r.json(ctx, r.oncall, "on-call alert", "POST", "/alerts", map[string]any{"payment_id": g.PaymentID, "error": g.LastError}, g,
 			fmt.Sprintf("saga-%d-alert-%d", g.ID, g.Run))) // new on every replay: a second failure is news
 	}
 	wait := time.Duration(0)
@@ -179,7 +181,7 @@ func (r *Runner) syncCRM(ctx context.Context, g store.Saga) error {
 		}
 		// No Idempotency-Key here. A key means "ignore this if you have seen it",
 		// and ACTIVE must work a second time after a rollback and a replay.
-		if err = r.json(ctx, r.crm, "PUT", "/crm/accounts/"+g.AccountID, map[string]any{"standing": want}, g, ""); err != nil {
+		if err = r.json(ctx, r.crm, "crm", "PUT", "/crm/accounts/"+g.AccountID, map[string]any{"standing": want}, g, ""); err != nil {
 			return err
 		}
 		sent := want
@@ -190,19 +192,15 @@ func (r *Runner) syncCRM(ctx context.Context, g store.Saga) error {
 	return errors.New("the customer's standing keeps changing")
 }
 
-func (r *Runner) json(ctx context.Context, b *Breaker, method, path string, body any, g store.Saga, key string) error {
+func (r *Runner) json(ctx context.Context, b *Breaker, name, method, path string, body any, g store.Saga, key string) error {
 	raw, _ := json.Marshal(body)
-	return r.call(ctx, b, method, path, "application/json", raw, g, key)
-}
-
-func (r *Runner) call(ctx context.Context, b *Breaker, method, path, contentType string, body []byte, g store.Saga, key string) error {
-	return b.Do(func() error {
-		req, err := http.NewRequestWithContext(ctx, method, r.BaseURL+path, bytes.NewReader(body))
+	return r.step(ctx, b, name, g, func(ctx context.Context, traceparent string) error {
+		req, err := http.NewRequestWithContext(ctx, method, r.BaseURL+path, bytes.NewReader(raw))
 		if err != nil {
 			return err
 		}
-		req.Header.Set("Content-Type", contentType)
-		req.Header.Set("traceparent", obs.ChildSpan(g.Traceparent))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("traceparent", traceparent)
 		// We may die after the call and before saving, and then call again. For a
 		// POST, the key lets the other side see that it is the same request. A PUT
 		// carries the whole new value, so repeating it is harmless without one.
@@ -219,6 +217,18 @@ func (r *Runner) call(ctx context.Context, b *Breaker, method, path, contentType
 			return fmt.Errorf("%s %s: HTTP %d", method, path, res.StatusCode)
 		}
 		return nil
+	})
+}
+
+// step makes one call to an outside service: behind its breaker and with a span
+// of its own. An open breaker makes no call, so it leaves no span either.
+func (r *Runner) step(ctx context.Context, b *Breaker, name string, g store.Saga, call func(ctx context.Context, traceparent string) error) error {
+	return b.Do(func() error {
+		ctx, span := obs.Start(ctx, g.Traceparent, "saga: "+name, trace.SpanKindClient,
+			attribute.String("saga.status", g.Status), attribute.Int("attempt", g.Attempts+1))
+		err := call(ctx, span.Traceparent())
+		span.Finish(err)
+		return err
 	})
 }
 
