@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"go.opentelemetry.io/otel/trace"
 
 	"ledger/internal/event"
@@ -114,7 +115,8 @@ func runSend(ctx context.Context, args []string) {
 
 // runDemo tells the story of the system in six short scenes.
 func runDemo(ctx context.Context) {
-	c, s := newClient(), openStore(ctx)
+	c, s, q := newClient(), openStore(ctx), openQueue(ctx)
+	settle(ctx, s, q)
 	downstream := env("DOWNSTREAM_URL", "http://localhost:8090")
 	run := strconv.FormatInt(time.Now().UnixMilli()%1e9, 36)
 	acc := "acc_" + run
@@ -184,7 +186,7 @@ func runDemo(ctx context.Context) {
 	faults(`{}`)
 	var id int64
 	check(s.DB.QueryRow(ctx, `SELECT d.id FROM dlq d JOIN sagas g ON g.id = d.saga_id WHERE g.account_id = $1 AND d.status = 'OPEN'`, acc).Scan(&id))
-	check(replay(ctx, s, openQueue(ctx), id, "demo", nil))
+	check(replay(ctx, s, q, id, "demo", nil))
 	waitFor(`SELECT status = 'COMPLETED' FROM sagas WHERE account_id = $1 AND payment_id = $2`, acc, "p2"+run)
 	fmt.Printf("      open the receipt: http://localhost:4566/receipts/%s/p2%s.pdf\n", acc, run)
 	show(`SELECT 'payment', payment_id, state, standing FROM payments WHERE account_id = $1 ORDER BY 2`, acc)
@@ -195,6 +197,31 @@ func runDemo(ctx context.Context) {
 		check(errors.New(strings.Join(bad, "; ")))
 	}
 	fmt.Println("\nThe books hold: every entry sums to zero and every balance matches its postings.")
+}
+
+// settle waits until earlier work is finished, such as the queue that a speed
+// test leaves behind. Without it the demo would wait in that queue and give up,
+// and the fault in scene 5 would hit payments that are not its own.
+func settle(ctx context.Context, s *store.Store, q *queue.Queue) {
+	for i := range 300 {
+		var left int64
+		check(pgx.BeginTxFunc(ctx, s.DB, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error { // must not disturb the workers
+			return tx.QueryRow(ctx, `SELECT count(*) FROM sagas WHERE status = 'RUNNING'`).Scan(&left)
+		}))
+		depth, _, err := q.Depths(ctx)
+		check(err)
+		for _, n := range depth {
+			left += n
+		}
+		if left == 0 {
+			return
+		}
+		if i%10 == 0 {
+			fmt.Printf("waiting for earlier work to finish: %d left\n", left)
+		}
+		time.Sleep(time.Second)
+	}
+	check(errors.New("earlier work did not finish in five minutes"))
 }
 
 // runBench sends at a fixed rate and reports latency as the caller sees it.
