@@ -71,9 +71,27 @@ type stack struct {
 	lastProc int
 }
 
+// logBuffer can be read while the process still writes to it.
+type logBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *logBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *logBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
 type proc struct {
 	*exec.Cmd
-	log  *bytes.Buffer
+	log  *logBuffer
 	done chan struct{}
 }
 
@@ -178,7 +196,7 @@ func (s *stack) redisKeys(pattern string) (keys []string) {
 
 func (s *stack) start(service string, env ...string) *proc {
 	s.t.Helper()
-	p := &proc{Cmd: exec.Command(binary, service), log: &bytes.Buffer{}, done: make(chan struct{})}
+	p := &proc{Cmd: exec.Command(binary, service), log: &logBuffer{}, done: make(chan struct{})}
 	p.Env = append(append([]string{}, s.env...), env...)
 	p.Stderr = p.log
 	must(s.t, p.Start())

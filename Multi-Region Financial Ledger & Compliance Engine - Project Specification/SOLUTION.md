@@ -23,12 +23,12 @@ The test for step 5 is simple: wipe Redis while the system runs. The books must 
 ```mermaid
 flowchart TD
     P[Payment provider] -->|signed webhook| G[Gateway]
-    G -->|"claim ID + publish, one atomic step"| R[("Redis: partitioned streams<br/>+ idempotency keys")]
+    G -->|"claim ID + publish, one atomic step"| R[("Redis Cluster: partitioned streams<br/>+ idempotency keys, each on two nodes")]
     G -.->|signed but unusable| R
     R -->|in order, per account| W[Worker]
     W -->|one SERIALIZABLE transaction| DB[("PostgreSQL<br/>source of truth")]
     DB -->|saga rows| S[Saga runners]
-    S --> C[CRM] --> F[Receipt PDF] --> N[Notification]
+    S --> C[CRM] --> F[Receipt PDF in S3] --> N[Notification]
     DB --- D[DLQ + manual queue]
     O[Operator] -->|inspect, replay, discard| D
 ```
@@ -37,7 +37,7 @@ Each part has one job, and each boundary has one promise:
 
 | Part | Its promise | If it were missing |
 |---|---|---|
-| Gateway | "202 means it is on disk" | Callers wait for the database |
+| Gateway | "202 means it is on disk, and a second node has it" | Callers wait for the database |
 | Buffer | "In order per account, until acknowledged" | A burst takes the database down |
 | Worker + PostgreSQL | "Applied once, completely, or not at all" | Double charges |
 | Saga | "The follow-up work finishes or is undone" | An active customer with no receipt |
@@ -59,6 +59,16 @@ One Lua script does both. This works only because both keys share a `{pN}` hash 
 
 **When to choose Kafka instead:** when you need days of replay, many consumer teams, or more data than fits in memory. The claim and the publish are then in two systems. Publish first, treat the Redis key as a hint, and let PostgreSQL remove the duplicates. The database side stays as it is.
 
+### No second copy, no 202
+
+The streams are spread over three Redis nodes, and each node has a copy that takes over if it dies. Redis copies messages *after* it has answered. So a node could say yes, die, and take the message with it.
+
+The gateway therefore asks Redis `WAIT 1` after every write: has a second node got this? Only then does it send the 202. Without that confirmation within 0.4 s it tries again for up to a second, and then answers **503**, which tells the provider to send the event again. That is safe, because a repeat is recognised.
+
+The choice has a price. When a node dies, its third of the accounts gets 503. First that lasts about 3.5 s, until the copy has taken over, and then until a second copy exists again. In the test the node came back after 8 s, and the 503s ended with it. If it never came back, that third would keep getting 503. The other choice is to accept messages that exist only once. For a payment system, "please send that again" is better than a promise that may not hold.
+
+What `WAIT` does not give: it is a check, not an agreement between nodes as in Kafka or Raft. If a node and its copy are lost together, disks included, messages that were still waiting are lost. The books stay right, and the provider's own records are then the only way to find what is missing.
+
 ### What Redis has to remember, and for how long
 
 Because PostgreSQL remembers every event for good, Redis only needs enough to answer quickly:
@@ -71,7 +81,7 @@ Because PostgreSQL remembers every event for good, Redis only needs enough to an
 
 The 10 minutes is a memory setting, not a safety setting. Providers may retry for hours or days. A repeat after the 10 minutes costs one database lookup and nothing else.
 
-It also sets the limit. In a 14-minute run at 500 events/s, Redis stopped growing at **121 MB** and then shrank as old answers expired. New payments are refused above 80% of its 512 MB, so the same arithmetic gives room for roughly **1,600 events/s without end**, well above what the workers here can do. That second number is calculated, not measured. The first version kept answers for 24 hours. At full speed it would have refused new payments after about 21 minutes.
+It also sets the limit. In a 14-minute run at 500 events/s, Redis stopped growing at **118 MB** over the three main nodes and then shrank a little as old answers expired. The accounts are not spread evenly, because sixteen partitions do not divide by three: the fullest node held 51 MB. New payments are refused when any node is above 80% of its 200 MB, so the same arithmetic gives room for roughly **1,500 events/s without end**, well above what the workers here can do. That second number is calculated, not measured. The first version kept answers for 24 hours, and at full speed it would have refused new payments after about 21 minutes.
 
 ### Order comes from meaning, not from a sequence number
 
@@ -139,7 +149,10 @@ Three details that are easy to miss:
 | Worker, before COMMIT | PostgreSQL rolls back, message not acknowledged | The next owner applies it |
 | **Worker, after COMMIT, before ACK** | Posting exists, message not acknowledged | The next owner finds the row, skips the posting and acknowledges. The saga row is already there |
 | Saga runner, after the call, before saving | The step may run twice | The same `Idempotency-Key` is sent again |
-| Redis loses its data | The books are right, **but messages still in the buffer are gone** | `appendfsync always` makes this need a lost disk. A replica is the production answer |
+| **One Redis node**, after a 202 | Every message with a 202 is on its copy too | The copy takes over after about 3.5 s. Until a second copy exists again, that third of the accounts gets 503 |
+| A Redis node and its copy, with their disks | The books are right, **but messages still waiting there are gone** | Only the provider can send them again. Keep the two in different buildings, and compare with the provider's records |
+| Receipt storage, after storing, before answering | The file exists, we saw only a timeout | The same file is written again under the same name |
+| Trace collector | Nothing about the payments changes | Traces are thrown away until it is back |
 | PostgreSQL is down | Messages wait, the gateway still answers | Work resumes. An outage never sends messages to the DLQ |
 
 **The honest limit:** exactly-once *posting* is guaranteed, because it happens inside one database. Exactly-once *e-mail* is not. If the e-mail provider ignores the idempotency key and we crash at the wrong moment, a customer gets two. The CRM has a smaller gap: a request that we gave up on after 3 seconds could still arrive later and overwrite a newer one. Closing it needs a CRM that accepts version numbers.
@@ -181,13 +194,15 @@ The tax logic follows the spec's wording. Whether that wording is right under th
 ## 8. From this example to production
 
 - **Regions.** Give every account one home region that does all its writes, and copy to other regions for reading and disaster recovery. Two regions writing to one account would need agreement between them on every payment. A gateway in the wrong region forwards the event. Data-residency law may choose the home region for you.
-- **Redis.** A cluster with replicas, using `WAIT` before the 202, or Kafka with `acks=all`. The key layout is already cluster-ready but has not been run on a cluster.
-- **Throughput.** 650 to 930 events/s was the limit on one small machine. First add worker CPU and partitions, then batch several events of a partition into one transaction, then split accounts across databases.
+- **Redis.** The cluster runs here on one machine. In production the six nodes belong on different machines, with each copy in another zone than its original. If messages must survive the loss of two nodes at once, use Kafka with `acks=all` and three copies.
+- **Throughput.** Follow-up work and postings share four CPUs here, and at a steady 250 payments/s the receipts fall behind while the postings keep up. Add a graph and an alert for the age of the oldest waiting saga. First give the saga runners their own processes and machines, then add worker CPU and partitions, then batch several events of a partition into one transaction, then split accounts across databases.
+- **Receipts.** The code speaks S3, so real S3 needs another address and real credentials. LocalStack only imitates it.
 - **Secrets.** Keep them in a secret manager, with two valid keys per provider so they can be rotated.
 - **Audit log.** The hash chain shows edits, but someone with full database rights could rebuild all of it, or cut off its end. Copy the newest hash to write-once storage regularly.
 - **Operators.** The DLQ tool trusts the name it is given. Put it behind real sign-in.
 - **Alerts.** Prometheus works out when to alert, but nothing delivers it yet. Add Alertmanager and a pager or chat service.
-- **Still to add:** the OpenTelemetry exporter, real tax and location data, real object storage, dashboards, partial refunds, and cleaning up old rows.
+- **Tracing.** Send traces to a store that keeps them. Record every trace with an error, not only 1 in 10 of all: that decision has to be made after the trace is complete, in a collector.
+- **Still to add:** real tax and location data, partial refunds, and cleaning up old rows.
 
 ## 9. What the first version got wrong
 
@@ -202,5 +217,8 @@ A review of the first version found faults that its own tests had missed. A seco
 | Discarding a failed payment left the customer flagged for good | The fix for the customer's status counts open problems, but discarding one did not close it | When you add a flag, list every way it can be cleared |
 | With the alert service down, the CRM was not rolled back | The rollback came after the alert | Duties that do not depend on each other must not wait for each other |
 | `verify` missed deleted and changed rows | It only checked the rows that were there | Look for what is missing too, and compare with the original message. It still cannot notice if every trace of a payment is deleted from all tables. Only a copy kept elsewhere shows that |
+| Restarting the workers under load could make one crash with a deadlock | Each start ran the whole schema again. That locks tables that the other workers were using | "Safe to repeat" is not the same as "safe to repeat while others work". Now the schema runs only when it has changed |
 
-The tests had gaps as well. They signed messages with the function they were checking, so a wrong signature method would have passed. To close such gaps, sixteen bugs were planted on purpose, one at a time, and the suite now catches each of them.
+The last row was found later, while the cluster was being added.
+
+The tests had gaps as well. They signed messages with the function they were checking, so a wrong signature method would have passed. To close such gaps, twenty-four bugs were planted on purpose, one at a time, and the suite now catches each of them.
