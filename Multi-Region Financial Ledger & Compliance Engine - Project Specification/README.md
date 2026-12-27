@@ -80,6 +80,7 @@ From a clean copy, the full suite (40 tests) passed 5 times out of 5. The end-to
 | **2** Idempotency, hold buffer (15 min), causal replay, manual queue | Built and tested. Tests shorten the 15 minutes to 1.5 seconds |
 | **3** Double entry under SERIALIZABLE | Built and tested, enforced by the database |
 | **3** Tax by billing country and IP | Logic built and tested. **Rates and IP ranges are sample data** |
+| **3** Refunds | Built and tested for the full amount. **A payment refunded within seconds still gets its receipt and confirmation**, because it was paid, and the refund itself notifies nobody. The spec doesn't say what should happen |
 | **3** Saga with compensation | Built and tested, with one CRM standing per customer. CRM, storage, notifications and on-call are **stand-ins** |
 | **4** Four chaos scenarios | Built and passing |
 | **5** One-command compose file | Built and run. **One Redis node, not a cluster. A stand-in for object storage, not LocalStack** |

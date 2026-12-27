@@ -53,15 +53,21 @@ func TestRedisForgetsFinishedEvents(t *testing.T) {
 // Above 80% of its memory limit, new payments wait and settlements still pass.
 func TestMemoryPressure(t *testing.T) {
 	s := newStack(t)
+	// Ballast, so that a few connections more or less cannot tip the balance.
+	must(t, s.redis.SetRange(ctx, "ballast", 20<<20, "x").Err())
 	var used int64
 	fmt.Sscan(s.redis.InfoMap(ctx, "memory").Val()["Memory"]["used_memory"], &used)
 	old := s.redis.ConfigGet(ctx, "maxmemory").Val()["maxmemory"]
+	defer s.redis.Del(ctx, "ballast")
 	defer s.redis.ConfigSet(ctx, "maxmemory", old)
 	must(t, s.redis.ConfigSet(ctx, "maxmemory", fmt.Sprint(used*115/100)).Err())
+	waiting := s.event("CREATED", "early", "p", "1.00") // no worker runs, so it stays in flight
+	s.accept(waiting)
 	n := 0
 	created := func() int { n++; return s.send(s.event("CREATED", "a"+strconv.Itoa(n), "p", "1.00")) }
 	s.within(5*time.Second, "new payments to be refused", func() bool { return created() == 429 })
 	s.want("a settlement", s.send(s.event("SETTLED", "b", "p", "1.00")), 202)
+	s.want("a duplicate is no new work", s.send(waiting), 409)
 	must(t, s.redis.ConfigSet(ctx, "maxmemory", old).Err())
 	s.within(5*time.Second, "new payments to be welcome again", func() bool { return created() == 202 })
 }
@@ -214,6 +220,12 @@ func TestVerifyFindsDamage(t *testing.T) {
 		{"refund without an entry", `UPDATE payments SET state = 'REFUNDED' WHERE payment_id = 'p1'`, `UPDATE payments SET state = 'SETTLED' WHERE payment_id = 'p1'`},
 		{"legs added to an old entry", `INSERT INTO journal_postings (ledger_entry_id, ledger_account, currency, amount, direction)
 			SELECT id, 'x', 'EUR', v.a, v.d FROM ledger_entries, (VALUES (-7,'DEBIT'),(7,'CREDIT')) v(a,d)`, `DELETE FROM journal_postings WHERE ledger_account = 'x'`},
+		{"revenue moved to a made-up account", `UPDATE journal_postings SET ledger_account = 'x' WHERE ledger_account = 'revenue_clearing'`,
+			`UPDATE journal_postings SET ledger_account = 'revenue_clearing' WHERE ledger_account = 'x'`},
+		{"all events deleted", `CREATE TEMP TABLE kept AS TABLE events; DELETE FROM events`, `INSERT INTO events TABLE kept; DROP TABLE kept`},
+		{"all payments deleted", `CREATE TEMP TABLE kept AS TABLE payments; DELETE FROM payments`, `INSERT INTO payments TABLE kept; DROP TABLE kept`},
+		{"open payment deleted", `CREATE TEMP TABLE kept AS SELECT * FROM payments WHERE payment_id = 'p2'; DELETE FROM payments WHERE payment_id = 'p2'`,
+			`INSERT INTO payments TABLE kept; DROP TABLE kept`},
 	} {
 		run(c.damage)
 		if bad, err := s.store.Verify(ctx); err != nil || len(bad) == 0 {
@@ -324,5 +336,127 @@ func TestRetryAfterFollowsTheDrain(t *testing.T) {
 	t.Logf("Retry-After over time: %v", seen)
 	if len(seen) < 3 || seen[len(seen)-1] >= seen[1] {
 		t.Errorf("Retry-After did not follow the drain: %v", seen)
+	}
+}
+
+// Discarding a failed payment means "a person has dealt with it". The customer's
+// flag must go, unless another payment still needs it. Here the CRM is down
+// when the operator decides, and the worker is killed before it can say so.
+func TestDiscardClearsTheFlag(t *testing.T) {
+	s := newStack(t)
+	w := s.worker()
+	s.faults(`{"objects":"fail"}`)
+	for _, p := range []string{"p1", "p2"} {
+		s.accept(s.event("CREATED", "a1", p, "10.00"), s.event("SETTLED", "a1", p, "10.00"))
+	}
+	s.eventually("both compensated", func() bool { return s.count(`SELECT count(*) FROM sagas WHERE status = 'COMPENSATED'`) == 2 })
+	discard := func(p string) {
+		t.Helper()
+		id := s.text(`SELECT d.id::text FROM dlq d JOIN sagas g ON g.id = d.saga_id WHERE g.payment_id = $1`, p)
+		if out, err := s.cli("dlq", "discard", "-operator", "ana", "-rationale", "receipt sent by post", id); err != nil {
+			t.Fatal(out)
+		}
+	}
+	waiting := func() int64 {
+		return s.count(`SELECT count(*) FROM sagas WHERE status NOT IN ('COMPLETED','COMPENSATED','CLOSED')`)
+	}
+
+	s.faults(`{"crm":"fail"}`)
+	discard("p1")
+	s.want("p1 is no longer open", s.text(`SELECT standing FROM payments WHERE payment_id = 'p1'`), "OK")
+	w.kill9()
+	s.faults(`{}`)
+	s.worker()
+	s.eventually("the CRM is told", func() bool { return waiting() == 0 })
+	s.want("p2 is still open, so the CRM", s.outside().Standing["a1"], "PENDING_RECONCILIATION")
+	discard("p2")
+	s.within(20*time.Second, "the CRM to be ACTIVE", func() bool { return s.outside().Standing["a1"] == "ACTIVE" })
+	s.eventually("nothing left to do", func() bool { return waiting() == 0 })
+	s.want("no late e-mail", s.outside().Notifications["p1"], 0)
+	s.booksHold()
+}
+
+// Discard and replay pressed at the same moment: one wins, and the CRM agrees.
+func TestDiscardRacesReplay(t *testing.T) {
+	s := newStack(t)
+	s.worker()
+	s.faults(`{"objects":"fail"}`)
+	const n = 5
+	for i := range n {
+		id := strconv.Itoa(i)
+		s.accept(s.event("CREATED", "a"+id, "p"+id, "1.00"), s.event("SETTLED", "a"+id, "p"+id, "1.00"))
+	}
+	s.eventually("all compensated", func() bool { return s.count(`SELECT count(*) FROM sagas WHERE status = 'COMPENSATED'`) == n })
+	s.faults(`{}`)
+	items, err := s.store.DLQ(ctx, `status = 'OPEN'`)
+	must(t, err)
+	discarded := int64(0)
+	for _, item := range items {
+		var wg sync.WaitGroup
+		var replayErr, discardErr error
+		var closed int64
+		wg.Add(2)
+		go func() { defer wg.Done(); replayErr = s.store.MarkReplayed(ctx, item, "ana", "again") }()
+		go func() {
+			defer wg.Done()
+			closed, discardErr = s.store.Discard(ctx, []int64{item.ID}, "ben", "handled by phone")
+		}()
+		wg.Wait()
+		must(t, discardErr)
+		if (replayErr == nil) == (closed == 1) {
+			t.Errorf("item %d: replay error %v, discarded %d", item.ID, replayErr, closed)
+		}
+		discarded += closed
+	}
+	s.eventually("all sagas finished", func() bool { return s.count(`SELECT count(*) FROM sagas WHERE status IN ('COMPLETED','CLOSED')`) == n })
+	s.want("discarded sagas closed", s.count(`SELECT count(*) FROM sagas WHERE status = 'CLOSED'`), discarded)
+	for i := range n {
+		s.want("CRM", s.outside().Standing["a"+strconv.Itoa(i)], "ACTIVE")
+	}
+	t.Logf("%d discarded, %d replayed", discarded, n-discarded)
+}
+
+// A runner is still rolling back when the operator discards. Its late save must
+// not undo that decision.
+func TestDiscardDuringRollback(t *testing.T) {
+	s := newStack(t)
+	for _, typ := range []string{"CREATED", "SETTLED"} {
+		b, _ := json.Marshal(s.event(typ, "a1", "p1", "3.00"))
+		ev, _ := event.Parse(b)
+		_, err := s.store.Apply(ctx, "0", ev, b, "")
+		must(t, err)
+	}
+	g, err := s.store.ClaimSaga(ctx)
+	must(t, err)
+	g.Status = "COMPENSATING"
+	must(t, s.store.SaveSaga(ctx, g, 0, "SAGA_FAILED", "PENDING_RECONCILIATION"))
+	g, err = s.store.ClaimSaga(ctx)
+	must(t, err)
+	_, err = s.store.Discard(ctx, []int64{1}, "ana", "handled by phone")
+	must(t, err)
+	g.Status = "COMPENSATED"
+	must(t, s.store.SaveSaga(ctx, g, 0, "", ""))
+	s.want("saga", s.text(`SELECT status FROM sagas`), "CLOSING")
+	s.want("payment", s.text(`SELECT standing FROM payments`), "OK")
+}
+
+func TestReceiptShowsAmountAndTax(t *testing.T) {
+	s := newStack(t)
+	pdf := make(chan string, 9)
+	outside := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if b, _ := io.ReadAll(r.Body); strings.HasSuffix(r.URL.Path, ".pdf") {
+			pdf <- string(b)
+		}
+	}))
+	defer outside.Close()
+	s.worker("DOWNSTREAM_URL=" + outside.URL)
+	s.accept(s.event("CREATED", "a1", "p1", "119.00"), s.event("SETTLED", "a1", "p1", "119.00"))
+	select {
+	case doc := <-pdf:
+		for _, line := range []string{"(Amount: 119.00 EUR)", "(Tax included: 19.00 EUR)"} {
+			s.want(line, strings.Contains(doc, line), true)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("no receipt")
 	}
 }

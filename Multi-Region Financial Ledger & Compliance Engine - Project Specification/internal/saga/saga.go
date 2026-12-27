@@ -56,7 +56,7 @@ func (r *Runner) Run(ctx context.Context, n int) {
 					sleep(ctx, 200*time.Millisecond)
 					continue
 				}
-				if g.Status == "COMPENSATING" {
+				if g.Status != "RUNNING" {
 					r.compensate(ctx, g)
 				} else {
 					r.advance(ctx, g)
@@ -137,12 +137,15 @@ func (r *Runner) advance(ctx context.Context, g store.Saga) {
 func (r *Runner) compensate(ctx context.Context, g store.Saga) {
 	// Two separate duties: neither may wait for the other to work. Both are safe
 	// to repeat, so if one fails, both are simply done again.
-	err := errors.Join(r.syncCRM(ctx, g),
-		r.json(ctx, r.oncall, "POST", "/alerts", map[string]any{"payment_id": g.PaymentID, "error": g.LastError}, g,
+	err, next := r.syncCRM(ctx, g), "CLOSED"
+	if g.Status == "COMPENSATING" { // when CLOSING, a person already knows
+		next = "COMPENSATED"
+		err = errors.Join(err, r.json(ctx, r.oncall, "POST", "/alerts", map[string]any{"payment_id": g.PaymentID, "error": g.LastError}, g,
 			fmt.Sprintf("saga-%d-alert-%d", g.ID, g.Run))) // new on every replay: a second failure is news
+	}
 	wait := time.Duration(0)
 	if err == nil {
-		g.Status, g.Attempts = "COMPENSATED", 0
+		g.Status, g.Attempts = next, 0
 	} else {
 		if ctx.Err() != nil {
 			return

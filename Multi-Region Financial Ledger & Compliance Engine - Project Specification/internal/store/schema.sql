@@ -96,7 +96,8 @@ CREATE TABLE IF NOT EXISTS sagas (
   event_id    text NOT NULL,
   payment_id  text NOT NULL,
   status      text NOT NULL DEFAULT 'RUNNING'
-              CHECK (status IN ('RUNNING','COMPENSATING','COMPENSATED','NOTIFY_FAILED','COMPLETED')),
+              CHECK (status IN ('RUNNING','COMPENSATING','COMPENSATED','NOTIFY_FAILED','COMPLETED',
+                                'CLOSING','CLOSED')),  -- an operator discarded the failure
   step        int  NOT NULL DEFAULT 0,    -- next step to run
   attempts    int  NOT NULL DEFAULT 0,
   run         int  NOT NULL DEFAULT 1,    -- +1 each time an operator replays it
@@ -107,7 +108,7 @@ CREATE TABLE IF NOT EXISTS sagas (
   lease_token bigint NOT NULL DEFAULT 0,  -- +1 per claim; stale runners lose
   UNIQUE (account_id, event_id)
 );
-CREATE INDEX IF NOT EXISTS sagas_due ON sagas (next_run_at) WHERE status IN ('RUNNING','COMPENSATING');
+CREATE INDEX IF NOT EXISTS sagas_due ON sagas (next_run_at) WHERE status IN ('RUNNING','COMPENSATING','CLOSING');
 
 CREATE TABLE IF NOT EXISTS dlq (
   id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,

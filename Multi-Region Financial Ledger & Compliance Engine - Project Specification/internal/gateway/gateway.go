@@ -130,7 +130,7 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request, tp string) repl
 	if ev.Type == event.Created {
 		priority = queue.Low
 		if g.pressure.Load() {
-			return reply{429, map[string]string{"error": "OVERLOADED"}, g.retryAfter(ev.AccountID, 0)}
+			priority = queue.Refuse
 		}
 	}
 	res, err := g.Queue.Publish(r.Context(), ev, body, tp, priority)

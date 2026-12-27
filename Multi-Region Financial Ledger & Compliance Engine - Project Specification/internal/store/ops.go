@@ -116,6 +116,10 @@ func (s *Store) MarkReplayed(ctx context.Context, item DLQItem, operator, note s
 	})
 }
 
+// Discard closes items for good. For a failed payment it means "a person has
+// dealt with this", so the payment stops counting against its customer. The CRM
+// call is left to the saga runner: the order for it is in this transaction, so
+// neither a CRM that is down nor a killed process can lose it.
 func (s *Store) Discard(ctx context.Context, ids []int64, operator, rationale string) (int64, error) {
 	if strings.TrimSpace(operator) == "" || len(strings.TrimSpace(rationale)) < 10 {
 		return 0, errors.New("discard needs an operator and a rationale of at least 10 characters")
@@ -125,6 +129,18 @@ func (s *Store) Discard(ctx context.Context, ids []int64, operator, rationale st
 		tag, err := tx.Exec(ctx, `UPDATE dlq SET status = 'DISCARDED', operator = $2, rationale = $3, resolved_at = now()
 			WHERE id = ANY($1) AND status = 'OPEN'`, ids, operator, rationale)
 		n = tag.RowsAffected()
+		if err != nil {
+			return err
+		}
+		// Flag first, CRM second, as everywhere. A rollback may be running right
+		// now; the new token makes its late save miss.
+		_, err = tx.Exec(ctx, `WITH closing AS (
+				UPDATE sagas g SET status = 'CLOSING', attempts = 0, next_run_at = now(),
+				  lease_until = '-infinity', lease_token = lease_token + 1
+				FROM dlq d WHERE d.id = ANY($1) AND d.status = 'DISCARDED' AND g.id = d.saga_id
+				  AND g.status IN ('COMPENSATING','COMPENSATED') RETURNING g.account_id, g.payment_id)
+			UPDATE payments p SET standing = 'OK' FROM closing c
+			WHERE (p.account_id, p.payment_id) = (c.account_id, c.payment_id)`, ids)
 		return err
 	})
 	return n, err
@@ -194,7 +210,7 @@ const sagaLease = 30 * time.Second
 func (s *Store) ClaimSaga(ctx context.Context) (g Saga, err error) {
 	err = pgx.BeginTxFunc(ctx, s.DB, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `
-			WITH due AS (SELECT id FROM sagas WHERE status IN ('RUNNING','COMPENSATING')
+			WITH due AS (SELECT id FROM sagas WHERE status IN ('RUNNING','COMPENSATING','CLOSING')
 			             AND next_run_at <= now() AND lease_until < now()
 			             ORDER BY next_run_at LIMIT 1 FOR UPDATE SKIP LOCKED),
 			claimed AS (UPDATE sagas SET lease_until = now() + $1, lease_token = lease_token + 1
@@ -267,6 +283,15 @@ func verify(ctx context.Context, tx pgx.Tx) ([]string, error) {
 			WHERE e.kind = 'SETTLEMENT' AND EXISTS (SELECT 1 FROM journal_postings j WHERE j.ledger_entry_id = e.id
 			  HAVING (sum(amount) FILTER (WHERE amount > 0), sum(amount) FILTER (WHERE ledger_account = 'customer_cash:' || p.account_id), min(j.currency), max(j.currency))
 			         IS DISTINCT FROM (p.amount::numeric, -p.amount::numeric, p.currency, p.currency))`,
+		"an entry uses an account that does not exist": `SELECT count(*) FROM journal_postings j JOIN ledger_entries e ON e.id = j.ledger_entry_id
+			WHERE ledger_account NOT IN ('customer_cash:' || e.account_id, 'revenue_clearing') AND ledger_account NOT LIKE 'tax\_payable:__'`,
+		// Events, payments and entries must each find the others.
+		"an applied event has no payment": `SELECT count(*) FROM events e WHERE status = 'APPLIED'
+			AND NOT EXISTS (SELECT 1 FROM payments p WHERE (p.account_id, p.payment_id) = (e.account_id, e.payment_id))`,
+		"a payment has no event that created it": `SELECT count(*) FROM payments p WHERE NOT EXISTS (SELECT 1 FROM events e
+			WHERE (e.account_id, e.payment_id, e.type, e.status) = (p.account_id, p.payment_id, 'PAYMENT_CREATED', 'APPLIED'))`,
+		"an entry has no event behind it": `SELECT count(*) FROM ledger_entries l WHERE NOT EXISTS (SELECT 1 FROM events e
+			WHERE (e.account_id, e.event_id, e.payment_id, e.status) = (l.account_id, l.event_id, l.payment_id, 'APPLIED'))`,
 		"a refund entry and a refunded payment do not match": `SELECT count(*) FROM payments p WHERE (state = 'REFUNDED') <>
 			EXISTS (SELECT 1 FROM ledger_entries e WHERE (e.account_id, e.payment_id, e.kind) = (p.account_id, p.payment_id, 'REFUND'))`,
 		"a refund does not undo its settlement": `SELECT count(*) FROM (SELECT 1 FROM payments p

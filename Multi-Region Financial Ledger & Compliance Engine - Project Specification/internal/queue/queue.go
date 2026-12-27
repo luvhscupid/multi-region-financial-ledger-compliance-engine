@@ -81,7 +81,7 @@ if cur then
 end
 if ARGV[4] ~= 'force' then
   local depth = redis.call('XLEN', KEYS[2])
-  if depth >= tonumber(ARGV[6]) or (ARGV[4] == 'low' and depth >= tonumber(ARGV[5])) then
+  if ARGV[4] == 'refuse' or depth >= tonumber(ARGV[6]) or (ARGV[4] == 'low' and depth >= tonumber(ARGV[5])) then
     return {'SHED', '', depth}
   end
   local rate, burst = tonumber(ARGV[7]), tonumber(ARGV[8])
@@ -107,7 +107,8 @@ type PublishResult struct {
 const (
 	Low    = "low"
 	Normal = "normal"
-	Force  = "force" // operator replay: skips the limits, not the check for finished work
+	Refuse = "refuse" // memory is short: answer a duplicate, take nothing new
+	Force  = "force"  // operator replay: skips the limits, not the check for finished work
 )
 
 func (q *Queue) Publish(ctx context.Context, ev event.Event, body []byte, traceparent, priority string) (PublishResult, error) {

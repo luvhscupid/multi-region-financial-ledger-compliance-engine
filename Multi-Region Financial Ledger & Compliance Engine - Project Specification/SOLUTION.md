@@ -118,6 +118,12 @@ When the receipt fails for good, the saga sets the CRM to `PENDING_RECONCILIATIO
 
 The CRM has one standing per *customer*, but sagas run per *payment*. So no saga writes what its own payment thinks. It asks PostgreSQL about all payments of that customer: one open problem means `PENDING_RECONCILIATION`. After writing, it asks again and corrects the CRM if the answer has changed meanwhile, because another saga may have written in between.
 
+**When an operator discards a failed payment**, the discard means "a person has dealt with this". So the same transaction clears that payment's flag and orders one more CRM update from the saga runner. The other option was to refuse the discard. That would be simpler, but it leaves no way out for a payment that can never be replayed, and the reason the operator has to write would mean nothing. What follows from the choice:
+
+- Another failed payment of the same customer keeps the customer flagged.
+- If the CRM is down or the process is killed, the order is a row in PostgreSQL. It is retried until it works.
+- If someone replays the same item at that moment, one of the two wins and the other is refused.
+
 Three details that are easy to miss:
 
 - If the *CRM* step times out, we still compensate. A timeout does not say whether the CRM applied the change.
@@ -152,7 +158,7 @@ Three details that are easy to miss:
 | "Payload matches" for a completed event | What if it does not match? | 422 and a DLQ item. The first version stays |
 | Malformed input gets 400; also goes to the DLQ | Two answers for one thing? | Broken encoding: 400, not kept. Valid signature but unusable content: 422 and kept. Unsigned: 401, never kept, so strangers cannot fill the DLQ |
 | Release the lock on a transient failure | A later event could overtake this one | Retry in place. The backlog grows and backpressure answers |
-| Rate limit per account; 5,000 duplicates must get 409 or a cached result | The limiter would answer them with 429 | Duplicates are checked before the limits |
+| Rate limit per account; 5,000 duplicates must get 409 or a cached result | The limiter would answer them with 429 | Duplicates are checked before the limits, also when memory is short |
 | Drop "low-priority traffic" | Not defined | New payments go first. Settlements finish work that has begun |
 | Compare billing address with the *request* IP | A webhook comes from the provider's server, not the customer | The payload carries `customer_ip` |
 | "Higher non-resident tax rate" | Added on top, or inside the amount? | Inside: the money is already collected. Highest of the two countries' rates |
@@ -185,7 +191,7 @@ The tax logic follows the spec's wording. Whether that wording is right under th
 
 ## 9. What the first version got wrong
 
-A review of the first version found faults that its own tests had missed. The balances were right in every run. The mistakes were in the work around them, and each one teaches something. Every row now has a test that failed before the fix.
+A review of the first version found faults that its own tests had missed. A second review then found one that a fix had brought in. The balances were right in every run. The mistakes were in the work around them, and each one teaches something. Every row now has a test that failed before the fix.
 
 | What went wrong | Why | The lesson |
 |---|---|---|
@@ -193,7 +199,8 @@ A review of the first version found faults that its own tests had missed. The ba
 | Redis would fill up and refuse new payments | Every answer was kept for 24 hours | Ask how much memory a day of success needs, not only a day of failure |
 | A good payment hid a bad one in the CRM | Each payment wrote a status that belongs to the customer | Work out shared state from all its sources |
 | After a replay, a strict CRM kept the old status | The same idempotency key was sent again. The stand-in CRM was more forgiving than a real one | Stand-ins must be as strict as the real thing |
+| Discarding a failed payment left the customer flagged for good | The fix for the customer's status counts open problems, but discarding one did not close it | When you add a flag, list every way it can be cleared |
 | With the alert service down, the CRM was not rolled back | The rollback came after the alert | Duties that do not depend on each other must not wait for each other |
-| `verify` missed deleted and changed rows | It only checked the rows that were there | Look for what is missing too, and compare with the original message |
+| `verify` missed deleted and changed rows | It only checked the rows that were there | Look for what is missing too, and compare with the original message. It still cannot notice if every trace of a payment is deleted from all tables. Only a copy kept elsewhere shows that |
 
-The tests had gaps as well. They signed messages with the function they were checking, so a wrong signature method would have passed. To close such gaps, eleven bugs were planted on purpose, one at a time, and the suite now catches each of them.
+The tests had gaps as well. They signed messages with the function they were checking, so a wrong signature method would have passed. To close such gaps, sixteen bugs were planted on purpose, one at a time, and the suite now catches each of them.
