@@ -10,10 +10,9 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// nodesOf finds the node that holds an account's partition, and its replica.
-func (s *stack) nodesOf(partition int) (master, replica *redis.Client) {
+// nodesOf finds the node that holds a stream, and its replica.
+func (s *stack) nodesOf(key string) (master, replica *redis.Client) {
 	s.t.Helper()
-	key := fmt.Sprintf("{p%d}:events", partition)
 	master, err := s.redis.MasterForKey(ctx, key)
 	must(s.t, err)
 	info := master.InfoMap(ctx, "replication").Item("Replication", "slave0") // ip=...,port=7004,state=...
@@ -29,18 +28,29 @@ func (s *stack) nodesOf(partition int) (master, replica *redis.Client) {
 // must be 503, for a new event and for a repeat of it.
 func TestNoPromiseWithoutACopy(t *testing.T) {
 	s := newStack(t, "PARTITIONS=1")
-	_, replica := s.nodesOf(0)
+	freeze := func(stream string) (wait func()) {
+		_, replica := s.nodesOf(stream)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			replica.Do(ctx, "DEBUG", "SLEEP", "1.5") // shorter than the 2 s that count as dead
+		}()
+		time.Sleep(100 * time.Millisecond)
+		return func() { <-done }
+	}
 	e := s.event("CREATED", "a1", "p1", "1.00")
-	frozen := make(chan struct{})
-	go func() {
-		defer close(frozen)
-		replica.Do(ctx, "DEBUG", "SLEEP", "1.5") // shorter than the 2 s that count as dead
-	}()
-	time.Sleep(100 * time.Millisecond)
+	thaw := freeze("{p0}:events")
 	s.want("new event, copy not confirmed", s.send(e), 503)
 	s.want("repeat, copy not confirmed", s.send(e), 503)
-	<-frozen
+	thaw()
 	s.within(5*time.Second, "the copy to catch up", func() bool { return s.send(e) == 409 })
+
+	bad := s.event("CREATED", "a1", "p2", "NaN") // refused, but the operator is promised to see it
+	thaw = freeze("{poison}:events")
+	s.want("unusable event, copy not confirmed", s.send(bad), 503)
+	thaw()
+	s.within(5*time.Second, "the copy to catch up", func() bool { return s.send(bad) == 422 })
+
 	s.worker()
 	s.eventually("applied", func() bool { return s.count(`SELECT count(*) FROM payments`) == 1 })
 }
@@ -51,7 +61,7 @@ func TestRedisNodeCrashesMidBurst(t *testing.T) {
 	s := newStack(t, "ACCOUNT_RATE=100000", "ACCOUNT_BURST=100000")
 	s.worker()
 	s.worker()
-	victim, _ := s.nodesOf(0)
+	victim, _ := s.nodesOf("{p0}:events")
 	address := victim.Options().Addr
 
 	const senders, seconds = 20, 12
