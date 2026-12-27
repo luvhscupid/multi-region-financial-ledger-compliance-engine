@@ -13,7 +13,7 @@ You need Docker with the compose plugin. Nothing else.
 
 ```sh
 ./run.sh demo     # start everything, then walk through six short scenes
-./run.sh test     # unit tests + the chaos suite (about two minutes after the first build)
+./run.sh test     # unit tests + the chaos suite (about three minutes after the first build)
 ./run.sh bench -rate 500 -for 15s
 ./run.sh down     # stop, and delete the demo data
 ```
@@ -56,7 +56,7 @@ Everything ran on one virtual machine with 4 vCPUs (Intel Xeon, 2.30 GHz), 15 GB
 
 | Spec requirement | Result here |
 |---|---|
-| 202 in under 50 ms at p99 | **3.6 ms** at 500 requests/s and **5.7 ms** at 1,500 requests/s, with Redis flushing every write to disk (12 s runs). A separate review run got 5.2 and 9.8 ms |
+| 202 in under 50 ms at p99 | **3.9 ms** at 500 requests/s and **6.0 ms** at 1,500 requests/s, with Redis flushing every write to disk (12 s runs). Two separate review runs got 4.2 to 5.2 ms and 9.5 to 9.8 ms |
 | 5,000 duplicates, 50 threads, within 2 s | Sent in about **0.25 s**: one 202, and 4,999 answers of 409 or a cached 200. One posting |
 | SIGKILL after COMMIT, before ACK | One posting, one notification. A surviving worker finished in **5.1 s**, and up to 5 s of that is the dead worker's lease running out |
 | CRM hangs, cut off at 3,000 ms | First call cut off at about 3.2 s, counted from before the first payment was sent. Meanwhile 40 payments were posted in about 0.4 s, and the breaker opened after 8 to 10 CRM calls |
@@ -66,9 +66,9 @@ Also tested, though the spec does not ask for it: about 4,400 shuffled deliverie
 
 **Redis memory:** in a 14-minute run at 500 events/s it stopped growing at 121 MB of its 512 MB. SOLUTION.md explains what it has to remember.
 
-**The limit that was found:** two workers applied between **650 and 900 events/s** on this machine, depending on the run. At 1,500/s the gateway still answered quickly while the backlog grew. That is the buffer doing its job, but only for a burst.
+**The limit that was found:** two workers applied between **650 and 930 events/s** on this machine, depending on the run. At 1,500/s the gateway still answered quickly while the backlog grew. That is the buffer doing its job, but only for a burst.
 
-From a clean copy, the full suite (40 tests) passed 5 times out of 5. The end-to-end tests also passed once with Go's race detector on, and the parser was fuzzed for 20 seconds.
+From a clean copy, the full suite (44 tests) passed 4 times out of 4. The end-to-end tests also passed once with Go's race detector on, and the parser was fuzzed for 20 seconds.
 
 ## What is built, and what is not
 

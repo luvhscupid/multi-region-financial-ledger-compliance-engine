@@ -182,7 +182,7 @@ The tax logic follows the spec's wording. Whether that wording is right under th
 
 - **Regions.** Give every account one home region that does all its writes, and copy to other regions for reading and disaster recovery. Two regions writing to one account would need agreement between them on every payment. A gateway in the wrong region forwards the event. Data-residency law may choose the home region for you.
 - **Redis.** A cluster with replicas, using `WAIT` before the 202, or Kafka with `acks=all`. The key layout is already cluster-ready but has not been run on a cluster.
-- **Throughput.** 650 to 900 events/s was the limit on one small machine. First add worker CPU and partitions, then batch several events of a partition into one transaction, then split accounts across databases.
+- **Throughput.** 650 to 930 events/s was the limit on one small machine. First add worker CPU and partitions, then batch several events of a partition into one transaction, then split accounts across databases.
 - **Secrets.** Keep them in a secret manager, with two valid keys per provider so they can be rotated.
 - **Audit log.** The hash chain shows edits, but someone with full database rights could rebuild all of it, or cut off its end. Copy the newest hash to write-once storage regularly.
 - **Operators.** The DLQ tool trusts the name it is given. Put it behind real sign-in.
