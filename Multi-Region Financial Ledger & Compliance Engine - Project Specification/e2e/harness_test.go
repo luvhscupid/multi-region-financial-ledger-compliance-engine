@@ -33,8 +33,8 @@ import (
 var binary string
 
 func TestMain(m *testing.M) {
-	if os.Getenv("TEST_DATABASE_URL") == "" || os.Getenv("TEST_REDIS_URL") == "" {
-		fmt.Println("SKIPPED: set TEST_DATABASE_URL and TEST_REDIS_URL, or use ./run.sh test")
+	if os.Getenv("TEST_DATABASE_URL") == "" || os.Getenv("TEST_REDIS_URL") == "" || os.Getenv("TEST_S3_URL") == "" {
+		fmt.Println("SKIPPED: set TEST_DATABASE_URL, TEST_REDIS_URL and TEST_S3_URL, or use ./run.sh test")
 		os.Exit(0)
 	}
 	dir, _ := os.MkdirTemp("", "ledger")
@@ -106,7 +106,11 @@ func newStack(t *testing.T, env ...string) *stack {
 	gw, fk := freeAddr(), freeAddr()
 	s.gateway, s.fakes = "http://"+gw, "http://"+fk
 	s.env = append(append(os.Environ(), "DATABASE_URL="+dbURL, "REDIS_URL="+os.Getenv("TEST_REDIS_URL"),
-		"DOWNSTREAM_URL="+s.fakes, "PROVIDER_SECRETS=acmepay=test-secret", "BREAKER_COOLDOWN=1s"), env...)
+		"DOWNSTREAM_URL="+s.fakes, "PROVIDER_SECRETS=acmepay=test-secret", "BREAKER_COOLDOWN=1s",
+		"S3_URL="+os.Getenv("TEST_S3_URL"), "S3_BUCKET="+s.bucket()), env...)
+	if code, _ := s.s3("PUT", ""); code != 200 {
+		t.Fatalf("make bucket: %d", code)
+	}
 
 	s.start("fakes", "ADDR="+fk)
 	s.start("gateway", "ADDR="+gw)
@@ -267,6 +271,20 @@ func (s *stack) faults(f string) {
 	r, err := http.Post(s.fakes+"/faults", "application/json", strings.NewReader(f))
 	must(s.t, err)
 	r.Body.Close()
+}
+
+// s3 talks to storage directly, past the switch in the stand-ins, so a test sees
+// what is really stored.
+func (s *stack) bucket() string { return strings.ReplaceAll(s.dbName, "_", "-") }
+
+func (s *stack) s3(method, path string) (int, string) {
+	s.t.Helper()
+	req, _ := http.NewRequest(method, os.Getenv("TEST_S3_URL")+"/"+s.bucket()+path, nil)
+	r, err := httpClient.Do(req)
+	must(s.t, err)
+	defer r.Body.Close()
+	b, _ := io.ReadAll(r.Body)
+	return r.StatusCode, string(b)
 }
 
 func (s *stack) cli(args ...string) (string, error) {

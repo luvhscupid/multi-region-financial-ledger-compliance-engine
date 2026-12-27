@@ -71,7 +71,7 @@ func main() {
 	case "worker":
 		runWorker(ctx)
 	case "fakes":
-		serve(ctx, env("ADDR", ":8090"), fakes.Handler())
+		serve(ctx, env("ADDR", ":8090"), fakes.Handler(env("S3_URL", "http://localhost:4566")))
 	case "send":
 		runSend(ctx, args)
 	case "demo":
@@ -144,7 +144,8 @@ func runWorker(ctx context.Context) {
 	host, _ := os.Hostname()
 	w := &worker.Worker{ID: fmt.Sprintf("%s-%d", host, os.Getpid()), Queue: q, Store: s,
 		KillAfterCommit: os.Getenv("CHAOS_KILL_AFTER_COMMIT") == "1"}
-	saga.New(s, env("DOWNSTREAM_URL", "http://localhost:8090"), envDur("DOWNSTREAM_TIMEOUT", "3000ms"),
+	downstream := env("DOWNSTREAM_URL", "http://localhost:8090")
+	saga.New(s, downstream, env("S3_ENDPOINT", downstream+"/s3"), env("S3_BUCKET", "receipts"), envDur("DOWNSTREAM_TIMEOUT", "3000ms"),
 		envDur("BREAKER_COOLDOWN", "5s")).Run(ctx, envInt("SAGA_RUNNERS", 8))
 	go w.Housekeeping(ctx)
 	mux := http.NewServeMux()

@@ -442,21 +442,30 @@ func TestDiscardDuringRollback(t *testing.T) {
 
 func TestReceiptShowsAmountAndTax(t *testing.T) {
 	s := newStack(t)
-	pdf := make(chan string, 9)
-	outside := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if b, _ := io.ReadAll(r.Body); strings.HasSuffix(r.URL.Path, ".pdf") {
-			pdf <- string(b)
-		}
-	}))
-	defer outside.Close()
-	s.worker("DOWNSTREAM_URL=" + outside.URL)
+	s.worker()
 	s.accept(s.event("CREATED", "a1", "p1", "119.00"), s.event("SETTLED", "a1", "p1", "119.00"))
-	select {
-	case doc := <-pdf:
-		for _, line := range []string{"(Amount: 119.00 EUR)", "(Tax included: 19.00 EUR)"} {
-			s.want(line, strings.Contains(doc, line), true)
-		}
-	case <-time.After(20 * time.Second):
-		t.Fatal("no receipt")
+	s.eventually("completed", func() bool { return s.count(`SELECT count(*) FROM sagas WHERE status = 'COMPLETED'`) == 1 })
+	_, doc := s.s3("GET", "/a1/p1.pdf")
+	for _, line := range []string{"%PDF-1.4", "(Payment: p1)", "(Amount: 119.00 EUR)", "(Tax included: 19.00 EUR)"} {
+		s.want(line, strings.Contains(doc, line), true)
 	}
+}
+
+// Storage keeps the file but its answer gets lost, so we store it again. There
+// must be one receipt, and it must not have changed.
+func TestLostStorageAnswer(t *testing.T) {
+	s := newStack(t)
+	s.worker("DOWNSTREAM_TIMEOUT=500ms")
+	s.faults(`{"objects":"lose-answer"}`)
+	s.accept(s.event("CREATED", "a1", "p1", "119.00"), s.event("SETTLED", "a1", "p1", "119.00"))
+	s.eventually("a timeout", func() bool { return strings.Contains(s.text(`SELECT last_error FROM sagas`), "step 1") })
+	code, first := s.s3("GET", "/a1/p1.pdf")
+	s.want("stored although we saw a timeout", code, 200)
+	s.want("no e-mail yet", s.outside().Notifications["p1"], 0)
+	s.faults(`{}`)
+	s.eventually("completed", func() bool { return s.count(`SELECT count(*) FROM sagas WHERE status = 'COMPLETED'`) == 1 })
+	_, last := s.s3("GET", "/a1/p1.pdf")
+	s.want("same bytes", first == last && strings.HasPrefix(last, "%PDF"), true)
+	_, list := s.s3("GET", "?list-type=2")
+	s.want("files in storage", strings.Count(list, "<Key>"), 1)
 }

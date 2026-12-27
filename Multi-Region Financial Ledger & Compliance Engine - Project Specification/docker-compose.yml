@@ -10,6 +10,7 @@ x-app: &app
     REDIS_URL: redis://redis:6379/0
     DOWNSTREAM_URL: http://fakes:8090
     GATEWAY_URL: http://gateway:8080
+    S3_URL: http://localstack:4566
     PROVIDER_SECRETS: acmepay=local-demo-secret   # demo value, not a real secret
   depends_on:
     postgres: { condition: service_healthy }
@@ -28,7 +29,15 @@ services:
     deploy: { replicas: 2 }
     healthcheck: { test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8081/healthz"], interval: 2s, retries: 15 }
 
-  fakes: # CRM, object storage, notifications and on-call alerts
+  localstack: # S3 for the receipts
+    # Pinned: later versions refuse to start without a LocalStack account.
+    image: localstack/localstack:4.14.0
+    environment: { SERVICES: s3, DISABLE_EVENTS: "1" }
+    ports: ["127.0.0.1:4566:4566"]
+    volumes: ["./ops/localstack:/etc/localstack/init/ready.d:ro"]
+    healthcheck: { test: ["CMD", "curl", "-sf", "http://127.0.0.1:4566/receipts"], interval: 2s, retries: 30 }
+
+  fakes: # CRM, notifications, on-call alerts, and the switch in front of S3
     <<: *app
     command: fakes
     ports: ["127.0.0.1:8090:8090"]
@@ -66,9 +75,11 @@ services:
     environment:
       TEST_DATABASE_URL: postgres://ledger:ledger@postgres:5432/ledger?sslmode=disable
       TEST_REDIS_URL: redis://redis-tests:6379/0
+      TEST_S3_URL: http://localstack:4566
     depends_on:
       postgres: { condition: service_healthy }
       redis-tests: { condition: service_healthy }
+      localstack: { condition: service_healthy }
 
   redis-tests: # the suite wipes Redis and lowers its memory limit
     image: redis:7-alpine

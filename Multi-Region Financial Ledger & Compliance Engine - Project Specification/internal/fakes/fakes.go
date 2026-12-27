@@ -1,28 +1,36 @@
-// Package fakes stands in for the outside world: CRM, object storage,
-// notifications and on-call alerts, each with a switch to make it misbehave.
+// Package fakes stands in for the outside world: CRM, notifications and on-call
+// alerts, each with a switch to make it misbehave. Object storage is real S3
+// protocol: calls to /s3 are passed on to LocalStack, with a switch in between.
 package fakes
 
 import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"sync"
 	"time"
 )
 
 type State struct {
 	Standing      map[string]string `json:"standing"`      // CRM: account -> standing
-	Objects       map[string]int    `json:"objects"`       // storage: key -> bytes
 	Notifications map[string]int    `json:"notifications"` // payment -> messages sent
 	Alerts        map[string]int    `json:"alerts"`        // payment -> alerts raised
 	Traces        map[string]string `json:"traces"`        // request path -> last traceparent
 	Calls         map[string]int    `json:"calls"`         // service -> calls that arrived
 }
 
-func Handler() http.Handler {
+func Handler(s3URL string) http.Handler {
+	target, err := url.Parse(s3URL)
+	if err != nil {
+		panic(err)
+	}
+	s3 := httputil.NewSingleHostReverseProxy(target)
 	var mu sync.Mutex
-	st := State{map[string]string{}, map[string]int{}, map[string]int{}, map[string]int{}, map[string]string{}, map[string]int{}}
-	faults := map[string]string{} // service -> "hang" | "fail"
+	st := State{map[string]string{}, map[string]int{}, map[string]int{}, map[string]string{}, map[string]int{}}
+	faults := map[string]string{} // service -> "hang" | "fail", and "lose-answer" for objects
 	seen := map[string]bool{}
 
 	// do applies the fault, then runs fn once per Idempotency-Key.
@@ -64,7 +72,29 @@ func Handler() http.Handler {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("PUT /crm/accounts/{id}", do("crm", func(r *http.Request, b []byte) { st.Standing[r.PathValue("id")] = field(b, "standing") }))
-	mux.HandleFunc("PUT /objects/{key...}", do("objects", func(r *http.Request, b []byte) { st.Objects[r.PathValue("key")] = len(b) }))
+	mux.HandleFunc("/s3/", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		fault := faults["objects"]
+		st.Calls["objects"]++
+		st.Traces[r.URL.Path] = r.Header.Get("traceparent")
+		mu.Unlock()
+		switch fault {
+		case "fail":
+			http.Error(w, "simulated failure", 500)
+			return
+		case "lose-answer": // the file is stored, but the caller never hears of it
+			stored := httptest.NewRecorder()
+			http.StripPrefix("/s3", s3).ServeHTTP(stored, r)
+			fallthrough
+		case "hang":
+			select {
+			case <-time.After(35 * time.Second):
+			case <-r.Context().Done():
+			}
+			return
+		}
+		http.StripPrefix("/s3", s3).ServeHTTP(w, r)
+	})
 	mux.HandleFunc("POST /notify", do("notify", func(r *http.Request, b []byte) { st.Notifications[field(b, "payment_id")]++ }))
 	mux.HandleFunc("POST /alerts", do("oncall", func(r *http.Request, b []byte) { st.Alerts[field(b, "payment_id")]++ }))
 	mux.HandleFunc("POST /faults", func(w http.ResponseWriter, r *http.Request) {

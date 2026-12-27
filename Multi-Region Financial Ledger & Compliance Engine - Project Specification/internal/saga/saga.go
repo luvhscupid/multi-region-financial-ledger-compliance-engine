@@ -29,17 +29,19 @@ type Runner struct {
 	Backoff     time.Duration
 
 	client  *http.Client
+	storage *Storage
 	crm     *Breaker
 	objects *Breaker
 	notify  *Breaker
 	oncall  *Breaker
 }
 
-func New(s *store.Store, baseURL string, timeout, cooldown time.Duration) *Runner {
+func New(s *store.Store, baseURL, s3URL, bucket string, timeout, cooldown time.Duration) *Runner {
 	b := func() *Breaker { return &Breaker{Threshold: 3, Cooldown: cooldown} }
+	// The client timeout covers the whole call: connect, headers and body.
+	client := &http.Client{Timeout: timeout}
 	return &Runner{Store: s, BaseURL: baseURL, MaxAttempts: 4, Backoff: 200 * time.Millisecond,
-		// The client timeout covers the whole call: connect, headers and body.
-		client: &http.Client{Timeout: timeout}, crm: b(), objects: b(), notify: b(), oncall: b()}
+		client: client, storage: NewStorage(s3URL, bucket, client), crm: b(), objects: b(), notify: b(), oncall: b()}
 }
 
 // Run starts n runners. They are separate from the partition loops, so a hung
@@ -82,8 +84,12 @@ func (r *Runner) advance(ctx context.Context, g store.Saga) {
 		pdf := ReceiptPDF([]string{"Payment receipt", "Date: " + g.SettledAt.UTC().Format("2006-01-02"),
 			"Payment: " + g.PaymentID, "Account: " + g.AccountID,
 			"Amount: " + event.FormatAmount(g.Amount, g.Currency), "Tax included: " + event.FormatAmount(g.Tax, g.Currency)})
-		// The object name comes from the payment, so a repeat overwrites itself.
-		err = r.call(ctx, r.objects, "PUT", "/objects/receipts/"+g.AccountID+"/"+g.PaymentID+".pdf", "application/pdf", pdf, g, "")
+		// A timeout does not say whether the file was stored. That is fine: the
+		// name and every byte come from the ledger, so a repeat puts the same file
+		// in the same place. There can be no second receipt and no other version.
+		err = r.objects.Do(func() error {
+			return r.storage.Put(ctx, g.AccountID+"/"+g.PaymentID+".pdf", "application/pdf", pdf, obs.ChildSpan(g.Traceparent))
+		})
 	case stepNotify:
 		err = r.json(ctx, r.notify, "POST", "/notify", map[string]any{"account_id": g.AccountID, "payment_id": g.PaymentID}, g,
 			fmt.Sprintf("saga-%d-notify", g.ID)) // the same on every replay: one e-mail, ever

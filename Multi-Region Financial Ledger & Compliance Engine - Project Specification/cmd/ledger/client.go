@@ -174,6 +174,7 @@ func runDemo(ctx context.Context) {
 	check(s.DB.QueryRow(ctx, `SELECT d.id FROM dlq d JOIN sagas g ON g.id = d.saga_id WHERE g.account_id = $1 AND d.status = 'OPEN'`, acc).Scan(&id))
 	check(replay(ctx, s, openQueue(ctx), id, "demo", nil))
 	waitFor(`SELECT status = 'COMPLETED' FROM sagas WHERE account_id = $1 AND payment_id = $2`, acc, "p2"+run)
+	fmt.Printf("      open the receipt: http://localhost:4566/receipts/%s/p2%s.pdf\n", acc, run)
 	show(`SELECT 'payment', payment_id, state, standing FROM payments WHERE account_id = $1 ORDER BY 2`, acc)
 
 	bad, err := s.Verify(ctx)

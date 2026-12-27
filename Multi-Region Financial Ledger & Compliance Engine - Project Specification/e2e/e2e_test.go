@@ -254,8 +254,8 @@ func TestSagaCompensationAndReplay(t *testing.T) {
 	s.want("CRM", o.Standing["a1"], "ACTIVE")
 	s.want("payment", s.text(`SELECT standing FROM payments`), "OK")
 	s.want("notifications", o.Notifications["p1"], 1)
-	if o.Objects["receipts/a1/p1.pdf"] == 0 {
-		t.Error("no receipt")
+	if code, _ := s.s3("GET", "/a1/p1.pdf"); code != 200 {
+		t.Errorf("receipt: %d", code)
 	}
 	if out, err := s.cli("dlq", "replay", "-operator", "ana", "1"); err == nil {
 		t.Errorf("a second replay should be refused: %s", out)
