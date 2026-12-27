@@ -155,14 +155,16 @@ func (w *Worker) handle(ctx context.Context, p int, m queue.Message) error {
 	}
 
 	for _, o := range outs {
-		v := queue.Done
+		var err error
 		switch o.Status {
-		case store.Held:
-			v = queue.InFlight // not finished: a duplicate still gets 409
-		case store.Rejected:
-			v = queue.Failed // may be sent again, corrected
+		case store.Held: // not finished: a duplicate still gets 409
+			err = w.Queue.SetState(ctx, o.Event.AccountID, o.Event.EventID, queue.InFlight, o.Fingerprint, "")
+		case store.Rejected: // may be sent again, corrected
+			err = w.Queue.Forget(ctx, o.Event.AccountID, o.Event.EventID)
+		default:
+			err = w.Queue.SetState(ctx, o.Event.AccountID, o.Event.EventID, queue.Done, o.Fingerprint, o.Result)
 		}
-		if err := w.Queue.SetState(ctx, o.Event.AccountID, o.Event.EventID, v, o.Fingerprint, o.Result); err != nil {
+		if err != nil {
 			return err
 		}
 		label := o.Status
@@ -192,7 +194,7 @@ func (w *Worker) bury(ctx context.Context, p int, m queue.Message, ev *event.Eve
 		return err
 	}
 	if ev != nil {
-		if err := w.Queue.SetState(ctx, ev.AccountID, ev.EventID, queue.Failed, ev.Fingerprint(), ""); err != nil {
+		if err := w.Queue.Forget(ctx, ev.AccountID, ev.EventID); err != nil {
 			return err
 		}
 	}
@@ -229,7 +231,7 @@ func (w *Worker) Housekeeping(ctx context.Context) {
 			slog.Warn("expire held", "err", err)
 		}
 		for _, ev := range expired {
-			w.Queue.SetState(ctx, ev.AccountID, ev.EventID, queue.Failed, ev.Fingerprint(), "")
+			w.Queue.Forget(ctx, ev.AccountID, ev.EventID)
 		}
 		if counts, err := w.Store.DLQCounts(ctx); err == nil {
 			for q, n := range counts {

@@ -13,7 +13,7 @@ You need Docker with the compose plugin. Nothing else.
 
 ```sh
 ./run.sh demo     # start everything, then walk through six short scenes
-./run.sh test     # unit tests + the chaos suite (about a minute after the first build)
+./run.sh test     # unit tests + the chaos suite (about two minutes after the first build)
 ./run.sh bench -rate 500 -for 15s
 ./run.sh down     # stop, and delete the demo data
 ```
@@ -30,7 +30,7 @@ echo '{"event_id":"e1","account_id":"a1","payment_id":"p1","type":"PAYMENT_CREAT
 ./run.sh dlq show 1
 ./run.sh dlq replay  -operator ana -payload /dev/stdin 1 < fixed.json
 ./run.sh dlq discard -operator ana -rationale "provider confirmed a test event" -reason INVALID_AMOUNT
-./run.sh verify       # re-check the books from the raw rows
+./run.sh verify       # re-check the books against the raw rows and the original messages
 ```
 
 ## Where to start reading
@@ -46,7 +46,9 @@ Each step only needs the ones before it.
 7. `internal/saga/saga.go`: the work after the payment, and undoing it.
 8. `e2e/e2e_test.go`: every promise above, tested by breaking something.
 
-A good exercise: delete one safety rule, guess which test fails, then run `./run.sh test`.
+A good exercise: delete one safety rule, guess which test fails, then run `./run.sh test`. SOLUTION.md ends with [the mistakes the first version made](SOLUTION.md#9-what-the-first-version-got-wrong).
+
+If you run `go test ./...` yourself without a database, the end-to-end tests print `SKIPPED` and Go still reports `ok`. That is not a pass. `./run.sh test` always runs them.
 
 ## What was measured
 
@@ -72,14 +74,14 @@ The suite also ran once with Go's race detector on, and the parser was fuzzed fo
 |---|---|
 | **1** HMAC, 300 s window, UTF-8 and content-type checks | Built and tested |
 | **1** Durable, partitioned buffer | Built on Redis Streams, which the spec allows |
-| **1** Rate limit, shedding, dynamic `Retry-After` | Built and tested. The Redis memory-pressure trigger is built but **not tested** |
+| **1** Rate limit, shedding, dynamic `Retry-After` | Built and tested, including refusing new payments when Redis is above 80% of its memory limit |
 | **2** Idempotency, hold buffer (15 min), causal replay, manual queue | Built and tested. Tests shorten the 15 minutes to 1.5 seconds |
 | **3** Double entry under SERIALIZABLE | Built and tested, enforced by the database |
 | **3** Tax by billing country and IP | Logic built and tested. **Rates and IP ranges are sample data** |
-| **3** Saga with compensation | Built and tested. CRM, storage, notifications and on-call are **stand-ins** |
+| **3** Saga with compensation | Built and tested, with one CRM standing per customer. CRM, storage, notifications and on-call are **stand-ins** |
 | **4** Four chaos scenarios | Built and passing |
 | **5** One-command compose file | Built and run. **One Redis node, not a cluster. A stand-in for object storage, not LocalStack** |
 | **5** DLQ tool | Command line built and tested. No web dashboard |
-| **5** Metrics and alerts | Built. Prometheus loaded the rules and scraped all targets. **No Grafana dashboard** |
+| **5** Metrics and alerts | Built. Prometheus loads the rules and scrapes all targets. **Nothing delivers an alert** to a person yet, and there is **no Grafana dashboard** |
 | **5** Tracing | `traceparent` passes through every hop, tested. **No OpenTelemetry SDK or exporter yet**, so no trace view |
 | Multi-region | **Design only**, see SOLUTION.md |

@@ -17,6 +17,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"ledger/internal/event"
 	"ledger/internal/obs"
 	"ledger/internal/store"
 )
@@ -76,14 +77,16 @@ func (r *Runner) advance(ctx context.Context, g store.Saga) {
 	var err error
 	switch g.Step {
 	case stepCRM:
-		err = r.setStanding(ctx, g, "ACTIVE")
+		err = r.syncCRM(ctx, g)
 	case stepReceipt:
-		pdf := ReceiptPDF([]string{"Payment receipt", "Payment: " + g.PaymentID, "Account: " + g.AccountID,
-			fmt.Sprintf("Amount: %d minor units of %s", g.Amount, g.Currency)})
+		pdf := ReceiptPDF([]string{"Payment receipt", "Date: " + g.SettledAt.UTC().Format("2006-01-02"),
+			"Payment: " + g.PaymentID, "Account: " + g.AccountID,
+			"Amount: " + event.FormatAmount(g.Amount, g.Currency), "Tax included: " + event.FormatAmount(g.Tax, g.Currency)})
 		// The object name comes from the payment, so a repeat overwrites itself.
-		err = r.call(ctx, r.objects, "PUT", "/objects/receipts/"+g.AccountID+"/"+g.PaymentID+".pdf", "application/pdf", pdf, g, "receipt")
+		err = r.call(ctx, r.objects, "PUT", "/objects/receipts/"+g.AccountID+"/"+g.PaymentID+".pdf", "application/pdf", pdf, g, "")
 	case stepNotify:
-		err = r.json(ctx, r.notify, "POST", "/notify", map[string]any{"account_id": g.AccountID, "payment_id": g.PaymentID}, g, "notify")
+		err = r.json(ctx, r.notify, "POST", "/notify", map[string]any{"account_id": g.AccountID, "payment_id": g.PaymentID}, g,
+			fmt.Sprintf("saga-%d-notify", g.ID)) // the same on every replay: one e-mail, ever
 	}
 
 	save := func(wait time.Duration, reason, standing string) {
@@ -96,8 +99,6 @@ func (r *Runner) advance(ctx context.Context, g store.Saga) {
 		g.Step, g.Attempts, g.LastError = g.Step+1, 0, ""
 		if g.Step == stepEnd {
 			g.Status = "COMPLETED"
-			save(0, "", "OK")
-			return
 		}
 		save(0, "", "")
 	case ctx.Err() != nil: // shutting down: leave it to the lease
@@ -134,10 +135,11 @@ func (r *Runner) advance(ctx context.Context, g store.Saga) {
 // It retries without limit. Giving up here would leave a customer marked
 // ACTIVE that our books call unreconciled, with nothing left to fix it.
 func (r *Runner) compensate(ctx context.Context, g store.Saga) {
-	err := r.json(ctx, r.oncall, "POST", "/alerts", map[string]any{"payment_id": g.PaymentID, "error": g.LastError}, g, "alert")
-	if err == nil {
-		err = r.setStanding(ctx, g, "PENDING_RECONCILIATION")
-	}
+	// Two separate duties: neither may wait for the other to work. Both are safe
+	// to repeat, so if one fails, both are simply done again.
+	err := errors.Join(r.syncCRM(ctx, g),
+		r.json(ctx, r.oncall, "POST", "/alerts", map[string]any{"payment_id": g.PaymentID, "error": g.LastError}, g,
+			fmt.Sprintf("saga-%d-alert-%d", g.ID, g.Run))) // new on every replay: a second failure is news
 	wait := time.Duration(0)
 	if err == nil {
 		g.Status, g.Attempts = "COMPENSATED", 0
@@ -145,9 +147,7 @@ func (r *Runner) compensate(ctx context.Context, g store.Saga) {
 		if ctx.Err() != nil {
 			return
 		}
-		if !errors.Is(err, ErrOpen) {
-			obs.CompensationFailures.Inc()
-		}
+		obs.CompensationFailures.Inc()
 		g.Attempts++
 		wait = min(r.Backoff<<min(g.Attempts, 7), 30*time.Second) + jitter(r.Backoff)
 	}
@@ -156,16 +156,37 @@ func (r *Runner) compensate(ctx context.Context, g store.Saga) {
 	}
 }
 
-func (r *Runner) setStanding(ctx context.Context, g store.Saga, standing string) error {
-	return r.json(ctx, r.crm, "PUT", "/crm/accounts/"+g.AccountID, map[string]any{"standing": standing, "payment_id": g.PaymentID}, g, "crm-"+standing)
+// syncCRM tells the CRM what our payments say about this customer.
+//
+// Two sagas of one customer may do this at the same moment and overwrite each
+// other. So whoever writes looks again afterwards, and corrects it if the answer
+// has changed. This works because a payment is always flagged BEFORE its saga
+// calls the CRM: the last one to write has seen every flag.
+func (r *Runner) syncCRM(ctx context.Context, g store.Saga) error {
+	want, err := r.Store.Standing(ctx, g.AccountID)
+	for range 5 {
+		if err != nil {
+			return err
+		}
+		// No Idempotency-Key here. A key means "ignore this if you have seen it",
+		// and ACTIVE must work a second time after a rollback and a replay.
+		if err = r.json(ctx, r.crm, "PUT", "/crm/accounts/"+g.AccountID, map[string]any{"standing": want}, g, ""); err != nil {
+			return err
+		}
+		sent := want
+		if want, err = r.Store.Standing(ctx, g.AccountID); err == nil && want == sent {
+			return nil
+		}
+	}
+	return errors.New("the customer's standing keeps changing")
 }
 
-func (r *Runner) json(ctx context.Context, b *Breaker, method, path string, body any, g store.Saga, step string) error {
+func (r *Runner) json(ctx context.Context, b *Breaker, method, path string, body any, g store.Saga, key string) error {
 	raw, _ := json.Marshal(body)
-	return r.call(ctx, b, method, path, "application/json", raw, g, step)
+	return r.call(ctx, b, method, path, "application/json", raw, g, key)
 }
 
-func (r *Runner) call(ctx context.Context, b *Breaker, method, path, contentType string, body []byte, g store.Saga, step string) error {
+func (r *Runner) call(ctx context.Context, b *Breaker, method, path, contentType string, body []byte, g store.Saga, key string) error {
 	return b.Do(func() error {
 		req, err := http.NewRequestWithContext(ctx, method, r.BaseURL+path, bytes.NewReader(body))
 		if err != nil {
@@ -173,9 +194,12 @@ func (r *Runner) call(ctx context.Context, b *Breaker, method, path, contentType
 		}
 		req.Header.Set("Content-Type", contentType)
 		req.Header.Set("traceparent", obs.ChildSpan(g.Traceparent))
-		// We may die after the call and before saving, and then call again.
-		// The key lets the other side see that it is the same request.
-		req.Header.Set("Idempotency-Key", fmt.Sprintf("saga-%d-%s", g.ID, step))
+		// We may die after the call and before saving, and then call again. For a
+		// POST, the key lets the other side see that it is the same request. A PUT
+		// carries the whole new value, so repeating it is harmless without one.
+		if key != "" {
+			req.Header.Set("Idempotency-Key", key)
+		}
 		res, err := r.client.Do(req)
 		if err != nil {
 			return err

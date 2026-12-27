@@ -48,8 +48,9 @@ func Handler() http.Handler {
 			defer mu.Unlock()
 			st.Traces[r.URL.Path] = r.Header.Get("traceparent")
 			key := r.Header.Get("Idempotency-Key")
-			// PUTs carry the whole new value, so repeating one is harmless.
-			if r.Method == "PUT" || !seen[key] {
+			// As strict as the real ones: a key seen before means "already done",
+			// and then nothing changes, whatever the body says.
+			if key == "" || !seen[key] {
 				seen[key] = true
 				fn(r, body)
 			}

@@ -103,6 +103,12 @@ func TestDownstreamHang(t *testing.T) {
 	if calls > 8+2+1 {
 		t.Errorf("breaker let %d calls through", calls)
 	}
+	// Left alone, 8 runners would start 8 new calls every 3 s. An open breaker
+	// lets one probe through per cooldown instead.
+	time.Sleep(5 * time.Second)
+	if later := s.outside().Calls["crm"]; later > calls+3 {
+		t.Errorf("breaker is not holding: %d calls grew to %d", calls, later)
+	}
 	s.faults(`{}`)
 	s.eventually("recovery", func() bool { return s.count(`SELECT count(*) FROM sagas WHERE status = 'COMPLETED'`) == n })
 	s.booksHold()
@@ -143,7 +149,9 @@ func TestSplitBrain(t *testing.T) {
 	s := newStack(t)
 	first := s.worker()
 	s.accept(s.event("CREATED", "a1", "p1", "100.00"))
-	s.eventually("created", func() bool { return s.count(`SELECT count(*) FROM payments`) == 1 })
+	// Wait for the acknowledgement too, or the next worker inherits this message
+	// and dies on the wrong one.
+	s.eventually("created and acknowledged", func() bool { return s.count(`SELECT count(*) FROM payments`) == 1 && s.backlog() == 0 })
 	first.Process.Signal(syscall.SIGTERM)
 	<-first.done
 
@@ -167,14 +175,6 @@ func TestSplitBrain(t *testing.T) {
 	s.want("balance", s.count(`SELECT balance FROM account_balances`), int64(-10000))
 	s.want("one notification", s.outside().Notifications["p1"], 1)
 	s.booksHold()
-}
-
-func (s *stack) idemKey(acc, id string) string {
-	keys := s.redis.Keys(ctx, "*idem:"+acc+":"+id).Val()
-	if len(keys) == 0 {
-		return ""
-	}
-	return s.redis.Get(ctx, keys[0]).Val()
 }
 
 func (s *stack) backlog() (n int64) {
@@ -212,15 +212,16 @@ func TestHoldExpiresToOperatorQueue(t *testing.T) {
 	s.accept(s.event("SETTLED", "a1", "p1", "10.00"))
 	s.eventually("held", func() bool { return s.count(`SELECT count(*) FROM events WHERE status = 'HELD'`) == 1 })
 	s.want("duplicate of a held event", s.send(s.event("SETTLED", "a1", "p1", "10.00")), 409)
+	key := s.redis.Keys(ctx, "*idem:a1:p1_settled").Val()[0]
+	inflight := s.redis.Get(ctx, key).Val()
 	s.eventually("expired", func() bool {
 		return s.count(`SELECT count(*) FROM dlq WHERE queue = 'manual_intervention' AND reason = 'UNRESOLVED_DEPENDENCY'`) == 1
 	})
 	s.want("no money moved", s.count(`SELECT count(*) FROM ledger_entries`), int64(0))
 	// Pretend the worker died right after moving it, before it updated Redis: the
 	// key still says "in flight". A replay must get through all the same.
-	s.eventually("key released", func() bool { return strings.HasPrefix(s.idemKey("a1", "p1_settled"), "FAILED") })
-	must(t, s.redis.Set(ctx, s.redis.Keys(ctx, "*idem:a1:p1_settled").Val()[0],
-		strings.Replace(s.idemKey("a1", "p1_settled"), "FAILED", "INFLIGHT", 1), 0).Err())
+	s.eventually("key released", func() bool { return len(s.redis.Keys(ctx, "*idem*").Val()) == 0 })
+	must(t, s.redis.Set(ctx, key, inflight, 0).Err())
 	// The missing event turns up late. The operator replays the parked one.
 	s.accept(s.event("CREATED", "a1", "p1", "10.00"))
 	out, err := s.cli("dlq", "replay", "-operator", "ana", "1")
@@ -338,6 +339,9 @@ func TestDatabaseRefuses(t *testing.T) {
 	}
 	if _, err := s.store.DB.Exec(ctx, entry+leg(-100, "DEBIT")+leg(100, "CREDIT")); err != nil {
 		t.Fatalf("balanced entry refused: %v", err)
+	}
+	if _, err := s.store.DB.Exec(ctx, leg(-5, "DEBIT")+leg(5, "CREDIT")); err == nil {
+		t.Error("legs were added to an entry that was already committed")
 	}
 	for _, sql := range []string{`UPDATE journal_postings SET amount = amount * 2`, `DELETE FROM ledger_entries`, `TRUNCATE journal_postings`} {
 		if _, err := s.store.DB.Exec(ctx, sql); err == nil {

@@ -52,7 +52,7 @@ func replay(ctx context.Context, s *store.Store, q *queue.Queue, id int64, opera
 			return errors.New("this event_id is already taken by different content; send the correction under a new event_id")
 		}
 	}
-	return s.MarkReplayed(ctx, id, operator, note)
+	return s.MarkReplayed(ctx, item, operator, note)
 }
 
 type client struct {

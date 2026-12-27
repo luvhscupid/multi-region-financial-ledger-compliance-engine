@@ -18,9 +18,11 @@ import (
 )
 
 const (
-	Group     = "ledger"
-	KeyTTL    = 24 * time.Hour
-	poisonKey = "{poison}:events"
+	Group = "ledger"
+	// An "in flight" key normally goes away when the event is finished. This is
+	// only the limit for one that a crash left behind.
+	inFlightTTL = 24 * time.Hour
+	poisonKey   = "{poison}:events"
 )
 
 type Verdict string
@@ -32,7 +34,6 @@ const (
 	Mismatch    Verdict = "MISMATCH" // same ID, different content
 	Shed        Verdict = "SHED"     // backlog too deep
 	RateLimited Verdict = "RATE_LIMITED"
-	Failed      Verdict = "FAILED" // rejected earlier; may be submitted again
 )
 
 type Limits struct {
@@ -44,6 +45,11 @@ type Queue struct {
 	R          redis.UniversalClient
 	Partitions int
 	Limits     Limits
+
+	// DoneTTL is how long a finished event's answer stays cached. It decides how
+	// much memory Redis needs, and nothing about safety: PostgreSQL remembers
+	// every event for good.
+	DoneTTL time.Duration
 }
 
 func (q *Queue) Partition(account string) int {
@@ -68,13 +74,10 @@ var publishScript = redis.NewScript(`
 local cur = redis.call('GET', KEYS[1])
 if cur then
   local state, hash, result = string.match(cur, '^(%u+)|(%x*)|(.*)$')
+  if hash ~= ARGV[1] then return {'MISMATCH', '', 0} end
   -- An operator replay ignores a leftover "in flight" mark. A crash can leave
   -- one behind, and PostgreSQL still stops a second posting.
-  local stale = ARGV[4] == 'force' and state == 'INFLIGHT' and hash == ARGV[1]
-  if state ~= 'FAILED' and not stale then
-    if hash ~= ARGV[1] then return {'MISMATCH', '', 0} end
-    return {state, result, 0}
-  end
+  if ARGV[4] ~= 'force' or state ~= 'INFLIGHT' then return {state, result, 0} end
 end
 if ARGV[4] ~= 'force' then
   local depth = redis.call('XLEN', KEYS[2])
@@ -112,7 +115,7 @@ func (q *Queue) Publish(ctx context.Context, ev event.Event, body []byte, tracep
 	v, err := publishScript.Run(ctx, q.R,
 		[]string{q.idem(ev.AccountID, ev.EventID), stream(p), fmt.Sprintf("{p%d}:rate:%s", p, ev.AccountID)},
 		ev.Fingerprint(), body, traceparent, priority, q.Limits.Soft, q.Limits.Hard,
-		q.Limits.Rate, q.Limits.Burst, int(KeyTTL.Seconds())).Slice()
+		q.Limits.Rate, q.Limits.Burst, int(inFlightTTL.Seconds())).Slice()
 	if err != nil {
 		return PublishResult{}, err
 	}
@@ -211,7 +214,16 @@ func (q *Queue) FinishPoison(ctx context.Context, id string) error {
 
 // SetState updates the cached answer for an event.
 func (q *Queue) SetState(ctx context.Context, acc, ev string, v Verdict, fingerprint, result string) error {
-	return q.R.Set(ctx, q.idem(acc, ev), string(v)+"|"+fingerprint+"|"+result, KeyTTL).Err()
+	ttl := inFlightTTL
+	if v == Done {
+		ttl = q.DoneTTL
+	}
+	return q.R.Set(ctx, q.idem(acc, ev), string(v)+"|"+fingerprint+"|"+result, ttl).Err()
+}
+
+// Forget frees an event ID, so that a corrected version may be sent.
+func (q *Queue) Forget(ctx context.Context, acc, ev string) error {
+	return q.R.Del(ctx, q.idem(acc, ev)).Err()
 }
 
 // ---- partition ownership ---------------------------------------------------

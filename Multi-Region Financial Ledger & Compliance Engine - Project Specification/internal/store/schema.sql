@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS payments (
   customer_ip     text NOT NULL,
   PRIMARY KEY (account_id, payment_id)
 );
+CREATE INDEX IF NOT EXISTS payments_open ON payments (account_id) WHERE standing <> 'OK';
 
 CREATE TABLE IF NOT EXISTS ledger_entries (
   -- Random on purpose. SERIALIZABLE watches index PAGES, not only rows. With
@@ -98,6 +99,7 @@ CREATE TABLE IF NOT EXISTS sagas (
               CHECK (status IN ('RUNNING','COMPENSATING','COMPENSATED','NOTIFY_FAILED','COMPLETED')),
   step        int  NOT NULL DEFAULT 0,    -- next step to run
   attempts    int  NOT NULL DEFAULT 0,
+  run         int  NOT NULL DEFAULT 1,    -- +1 each time an operator replays it
   last_error  text NOT NULL DEFAULT '',
   traceparent text NOT NULL,
   next_run_at timestamptz NOT NULL DEFAULT now(),
@@ -142,6 +144,11 @@ BEGIN
   IF legs < 2 OR EXISTS (SELECT 1 FROM journal_postings WHERE ledger_entry_id = entry
                          GROUP BY currency HAVING sum(amount) <> 0) THEN
     RAISE EXCEPTION 'ledger entry % is not balanced', entry USING ERRCODE = 'check_violation';
+  END IF;
+  -- xmin is the transaction that wrote the row. An entry gets all its legs in the
+  -- transaction that made it. Later ones would rewrite history, balanced or not.
+  IF NOT EXISTS (SELECT 1 FROM ledger_entries WHERE id = entry AND xmin = pg_current_xact_id()::xid) THEN
+    RAISE EXCEPTION 'ledger entry % is closed; post a new entry instead', entry USING ERRCODE = 'restrict_violation';
   END IF;
   RETURN NULL;
 END $$;

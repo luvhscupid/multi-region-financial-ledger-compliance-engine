@@ -152,6 +152,16 @@ func parseAmount(raw json.RawMessage, currency string) (int64, error) {
 	return n, nil
 }
 
+// FormatAmount writes minor units the way people read them: "119.00 EUR".
+func FormatAmount(minor int64, currency string) string {
+	exp := exponents[currency]
+	if exp == 0 {
+		return fmt.Sprintf("%d %s", minor, currency)
+	}
+	digits := fmt.Sprintf("%0*d", exp+1, minor)
+	return digits[:len(digits)-exp] + "." + digits[len(digits)-exp:] + " " + currency
+}
+
 // Fingerprint identifies the meaning of an event, not its bytes. A provider
 // may re-serialise a retry with other whitespace or key order; that is still
 // the same event. The same ID with another amount is not.

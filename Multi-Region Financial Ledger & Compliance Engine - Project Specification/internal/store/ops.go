@@ -83,13 +83,17 @@ func (s *Store) DLQCounts(ctx context.Context) (map[string]int64, error) {
 
 // MarkReplayed closes an item. For a failed saga it also sets the saga going
 // again from the step that failed.
-func (s *Store) MarkReplayed(ctx context.Context, id int64, operator, note string) error {
+//
+// The item is sent first and closed second, so a crash in between leaves it on
+// the list. But a worker may refuse it again before it is closed, and that adds
+// to "seen" on this same row. So close it only if "seen" has not moved.
+func (s *Store) MarkReplayed(ctx context.Context, item DLQItem, operator, note string) error {
 	return s.Serializable(ctx, "dlq", func(tx pgx.Tx) error {
 		var saga *int64
 		err := tx.QueryRow(ctx, `UPDATE dlq SET status = 'REPLAYED', operator = $2, rationale = $3, resolved_at = now()
-			WHERE id = $1 AND status = 'OPEN' RETURNING saga_id`, id, operator, note).Scan(&saga)
+			WHERE id = $1 AND status = 'OPEN' AND seen = $4 RETURNING saga_id`, item.ID, operator, note, item.Seen).Scan(&saga)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return fmt.Errorf("item %d is not open", id)
+			return fmt.Errorf("item %d was refused again or closed by someone else; list the items to see", item.ID)
 		}
 		if err != nil || saga == nil {
 			return err
@@ -97,11 +101,17 @@ func (s *Store) MarkReplayed(ctx context.Context, id int64, operator, note strin
 		// A compensated saga starts over, because its CRM step was undone. One
 		// that only failed to notify repeats just that step.
 		tag, err := tx.Exec(ctx, `UPDATE sagas SET step = CASE status WHEN 'COMPENSATED' THEN 0 ELSE step END,
-			status = 'RUNNING', attempts = 0, next_run_at = now()
+			status = 'RUNNING', attempts = 0, run = run + 1, next_run_at = now()
 			WHERE id = $1 AND status IN ('COMPENSATED','NOTIFY_FAILED')`, *saga)
 		if err == nil && tag.RowsAffected() == 0 {
 			return errors.New("the saga is still compensating; try again when it has finished")
 		}
+		if err != nil {
+			return err
+		}
+		// The flag goes first. The saga's CRM step then reads it and tells the CRM.
+		_, err = tx.Exec(ctx, `UPDATE payments p SET standing = 'OK' FROM sagas s
+			WHERE s.id = $1 AND (p.account_id, p.payment_id) = (s.account_id, s.payment_id)`, *saga)
 		return err
 	})
 }
@@ -160,10 +170,21 @@ func (s *Store) ExpireHeld(ctx context.Context) ([]event.Event, error) {
 type Saga struct {
 	ID, Token                               int64
 	AccountID, PaymentID, Status, LastError string
-	Step, Attempts                          int
+	Step, Attempts, Run                     int
 	Traceparent                             string
-	Amount                                  int64
+	Amount, Tax                             int64
 	Currency                                string
+	SettledAt                               time.Time
+}
+
+// Standing is what the CRM should say about a customer. The CRM keeps one value
+// per customer, so it is worked out from all their payments, not from one.
+func (s *Store) Standing(ctx context.Context, account string) (standing string, err error) {
+	err = s.snapshot(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT CASE WHEN EXISTS (SELECT 1 FROM payments WHERE account_id = $1 AND standing <> 'OK')
+			THEN 'PENDING_RECONCILIATION' ELSE 'ACTIVE' END`, account).Scan(&standing)
+	})
+	return standing, err
 }
 
 const sagaLease = 30 * time.Second
@@ -178,16 +199,19 @@ func (s *Store) ClaimSaga(ctx context.Context) (g Saga, err error) {
 			             ORDER BY next_run_at LIMIT 1 FOR UPDATE SKIP LOCKED),
 			claimed AS (UPDATE sagas SET lease_until = now() + $1, lease_token = lease_token + 1
 			            FROM due WHERE sagas.id = due.id RETURNING sagas.*)
-			SELECT c.id, c.lease_token, c.account_id, c.payment_id, c.status, c.last_error, c.step, c.attempts, c.traceparent, p.amount, p.currency
-			FROM claimed c JOIN payments p USING (account_id, payment_id)`, sagaLease).
-			Scan(&g.ID, &g.Token, &g.AccountID, &g.PaymentID, &g.Status, &g.LastError, &g.Step, &g.Attempts, &g.Traceparent, &g.Amount, &g.Currency)
+			SELECT c.id, c.lease_token, c.account_id, c.payment_id, c.status, c.last_error, c.step, c.attempts, c.traceparent, c.run,
+				p.amount, p.currency, e.created_at,
+				(SELECT coalesce(sum(amount), 0)::bigint FROM journal_postings WHERE ledger_entry_id = e.id AND ledger_account LIKE 'tax_payable:%')
+			FROM claimed c JOIN payments p USING (account_id, payment_id) JOIN ledger_entries e USING (account_id, event_id)`, sagaLease).
+			Scan(&g.ID, &g.Token, &g.AccountID, &g.PaymentID, &g.Status, &g.LastError, &g.Step, &g.Attempts, &g.Traceparent, &g.Run,
+				&g.Amount, &g.Currency, &g.SettledAt, &g.Tax)
 	})
 	return g, err
 }
 
 // SaveSaga writes progress and gives the lease back. The token check is a
 // fence: a runner that froze past its lease cannot overwrite its successor.
-// failReason also files the saga in the DLQ; reconcile flags or clears the payment.
+// failReason also files the saga in the DLQ; standing, if set, flags the payment.
 func (s *Store) SaveSaga(ctx context.Context, g Saga, wait time.Duration, failReason string, standing string) error {
 	// READ COMMITTED is enough here: one row, guarded by its token, and no
 	// decision based on data read earlier in the transaction.
@@ -230,9 +254,25 @@ func (s *Store) Verify(ctx context.Context) (bad []string, err error) {
 func verify(ctx context.Context, tx pgx.Tx) ([]string, error) {
 	var bad []string
 	checks := map[string]string{
-		"an entry does not sum to zero":             `SELECT count(*) FROM (SELECT 1 FROM journal_postings GROUP BY ledger_entry_id, currency HAVING sum(amount) <> 0) x`,
-		"an entry has fewer than two legs":          `SELECT count(*) FROM ledger_entries e WHERE (SELECT count(*) FROM journal_postings p WHERE p.ledger_entry_id = e.id) < 2`,
-		"a balance differs from its postings":       `SELECT count(*) FROM account_balances b WHERE ROW(balance, version) <> (SELECT coalesce(sum(p.amount),0)::bigint, count(*) FROM journal_postings p WHERE p.ledger_account = 'customer_cash:' || b.account_id AND p.currency = b.currency)`,
+		"an entry does not sum to zero":    `SELECT count(*) FROM (SELECT 1 FROM journal_postings GROUP BY ledger_entry_id, currency HAVING sum(amount) <> 0) x`,
+		"an entry has fewer than two legs": `SELECT count(*) FROM ledger_entries e WHERE (SELECT count(*) FROM journal_postings p WHERE p.ledger_entry_id = e.id) < 2`,
+		"a balance is missing or differs from its postings": `SELECT count(*) FROM account_balances b
+			FULL JOIN (SELECT ledger_account, currency, sum(amount)::bigint AS total, count(*) AS n FROM journal_postings
+			           WHERE ledger_account LIKE 'customer_cash:%' GROUP BY 1, 2) p
+			ON p.ledger_account = 'customer_cash:' || b.account_id AND p.currency = b.currency
+			WHERE (b.balance, b.version) IS DISTINCT FROM (p.total, p.n)`,
+		// The credits of a settlement add up to the payment, whatever the tax was.
+		// Extra legs that balance each other would still raise this sum.
+		"a settlement differs from its payment": `SELECT count(*) FROM payments p JOIN ledger_entries e USING (account_id, payment_id)
+			WHERE e.kind = 'SETTLEMENT' AND EXISTS (SELECT 1 FROM journal_postings j WHERE j.ledger_entry_id = e.id
+			  HAVING (sum(amount) FILTER (WHERE amount > 0), sum(amount) FILTER (WHERE ledger_account = 'customer_cash:' || p.account_id), min(j.currency), max(j.currency))
+			         IS DISTINCT FROM (p.amount::numeric, -p.amount::numeric, p.currency, p.currency))`,
+		"a refund entry and a refunded payment do not match": `SELECT count(*) FROM payments p WHERE (state = 'REFUNDED') <>
+			EXISTS (SELECT 1 FROM ledger_entries e WHERE (e.account_id, e.payment_id, e.kind) = (p.account_id, p.payment_id, 'REFUND'))`,
+		"a refund does not undo its settlement": `SELECT count(*) FROM (SELECT 1 FROM payments p
+			JOIN ledger_entries e USING (account_id, payment_id) JOIN journal_postings j ON j.ledger_entry_id = e.id
+			WHERE p.state = 'REFUNDED' GROUP BY p.account_id, p.payment_id, j.ledger_account, j.currency HAVING sum(j.amount) <> 0) x`,
+		"an unsettled payment has entries":          `SELECT count(*) FROM payments p JOIN ledger_entries e USING (account_id, payment_id) WHERE p.state = 'CREATED'`,
 		"a settled payment has no settlement entry": `SELECT count(*) FROM payments p WHERE state <> 'CREATED' AND NOT EXISTS (SELECT 1 FROM ledger_entries e WHERE (e.account_id, e.payment_id, e.kind) = (p.account_id, p.payment_id, 'SETTLEMENT'))`,
 		"a settlement has no saga":                  `SELECT count(*) FROM ledger_entries e WHERE kind = 'SETTLEMENT' AND NOT EXISTS (SELECT 1 FROM sagas s WHERE (s.account_id, s.event_id) = (e.account_id, e.event_id))`,
 		"a high-risk payment has no audit record":   `SELECT count(*) FROM payments p WHERE risk = 'HIGH_COMPLIANCE_RISK' AND NOT EXISTS (SELECT 1 FROM compliance_audit a WHERE a.account_id = p.account_id AND a.record::json->>'payment_id' = p.payment_id)`,
@@ -246,7 +286,26 @@ func verify(ctx context.Context, tx pgx.Tx) ([]string, error) {
 			bad = append(bad, fmt.Sprintf("%s (%d)", rule, n))
 		}
 	}
-	rows, err := tx.Query(ctx, `SELECT account_id, seq, record, prev_hash, hash FROM compliance_audit ORDER BY account_id, seq`)
+	// The provider's own message is the evidence for what each payment should be.
+	rows, err := tx.Query(ctx, `SELECT e.payload, e.fingerprint, p.amount, p.currency FROM events e
+		JOIN payments p USING (account_id, payment_id) WHERE e.status = 'APPLIED'`)
+	if err != nil {
+		return nil, err
+	}
+	var payload []byte
+	var fingerprint, currency string
+	var amount int64
+	_, err = pgx.ForEachRow(rows, []any{&payload, &fingerprint, &amount, &currency}, func() error {
+		ev, err := event.Parse(payload)
+		if err != nil || ev.Fingerprint() != fingerprint || ev.Amount != amount || ev.Currency != currency {
+			bad = append(bad, fmt.Sprintf("payment %s of %s differs from the message that made it", ev.PaymentID, ev.AccountID))
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	rows, err = tx.Query(ctx, `SELECT account_id, seq, record, prev_hash, hash FROM compliance_audit ORDER BY account_id, seq`)
 	if err != nil {
 		return nil, err
 	}

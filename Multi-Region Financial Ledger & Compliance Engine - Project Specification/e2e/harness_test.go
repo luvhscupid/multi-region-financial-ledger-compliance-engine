@@ -5,6 +5,9 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -24,7 +27,6 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"ledger/internal/fakes"
-	"ledger/internal/gateway"
 	"ledger/internal/store"
 )
 
@@ -155,7 +157,12 @@ func (p *proc) kill9() { p.Process.Signal(syscall.SIGKILL); <-p.done }
 
 func (s *stack) eventually(what string, ok func() bool) {
 	s.t.Helper()
-	for deadline := time.Now().Add(60 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+	s.within(60*time.Second, what, ok)
+}
+
+func (s *stack) within(limit time.Duration, what string, ok func() bool) {
+	s.t.Helper()
+	for deadline := time.Now().Add(limit); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 		if ok() {
 			return
 		}
@@ -176,6 +183,14 @@ func (s *stack) event(typ, acc, pay, amount string) ev {
 	return e
 }
 
+// sign is written out here on purpose. Tests that sign with the gateway's own
+// function would still pass if that function used the wrong method.
+func sign(secret, ts string, body []byte) string {
+	m := hmac.New(sha256.New, []byte(secret))
+	m.Write([]byte(ts + "." + string(body)))
+	return hex.EncodeToString(m.Sum(nil))
+}
+
 var httpClient = &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{MaxIdleConnsPerHost: 200}}
 
 func (s *stack) raw(body []byte, skew time.Duration, edit func(*http.Request)) *http.Response {
@@ -184,7 +199,7 @@ func (s *stack) raw(body []byte, skew time.Duration, edit func(*http.Request)) *
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Provider", "acmepay")
 	req.Header.Set("X-Signature-Timestamp", ts)
-	req.Header.Set("X-Signature", gateway.Sign([]byte("test-secret"), ts, body))
+	req.Header.Set("X-Signature", sign("test-secret", ts, body))
 	if edit != nil {
 		edit(req)
 	}

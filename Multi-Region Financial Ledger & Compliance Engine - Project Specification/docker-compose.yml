@@ -65,9 +65,15 @@ services:
     command: go test ./... -count=1 -v
     environment:
       TEST_DATABASE_URL: postgres://ledger:ledger@postgres:5432/ledger?sslmode=disable
-      TEST_REDIS_URL: redis://redis:6379/9
+      TEST_REDIS_URL: redis://redis-tests:6379/0
     depends_on:
       postgres: { condition: service_healthy }
-      redis: { condition: service_healthy }
+      redis-tests: { condition: service_healthy }
+
+  redis-tests: # the suite wipes Redis and lowers its memory limit
+    image: redis:7-alpine
+    command: redis-server --appendonly yes --appendfsync always --maxmemory-policy noeviction
+    profiles: [tools]
+    healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 2s, retries: 30 }
 
 volumes: { pgdata: {}, redisdata: {} }

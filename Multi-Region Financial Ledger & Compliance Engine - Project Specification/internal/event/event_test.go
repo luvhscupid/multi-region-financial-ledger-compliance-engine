@@ -26,6 +26,15 @@ func TestAmounts(t *testing.T) {
 	}
 }
 
+func TestFormatAmount(t *testing.T) {
+	for want, got := range map[string]string{"119.00 EUR": FormatAmount(11900, "EUR"), "0.05 USD": FormatAmount(5, "USD"),
+		"0.00 EUR": FormatAmount(0, "EUR"), "500 JPY": FormatAmount(500, "JPY")} {
+		if got != want {
+			t.Errorf("got %s, want %s", got, want)
+		}
+	}
+}
+
 func TestDepth(t *testing.T) {
 	for _, open := range []string{`{"a":`, `[`} {
 		var r *Reject

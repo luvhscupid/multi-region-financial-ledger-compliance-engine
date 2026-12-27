@@ -21,7 +21,7 @@ var (
 	}, []string{"path", "code"})
 
 	// The spec labels this by account_id. One time series per customer would
-	// exhaust Prometheus, so the label is the partition; the account is logged.
+	// exhaust Prometheus, so the label is the partition.
 	LockContention = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "ledger_lock_contention_total", Help: "Serializable transactions that had to be retried.",
 	}, []string{"partition"})

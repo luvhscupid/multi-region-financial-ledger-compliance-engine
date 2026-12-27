@@ -59,6 +59,20 @@ One Lua script does both. This works only because both keys share a `{pN}` hash 
 
 **When to choose Kafka instead:** when you need days of replay, many consumer teams, or more data than fits in memory. The claim and the publish are then in two systems. Publish first, treat the Redis key as a hint, and let PostgreSQL remove the duplicates. The database side stays as it is.
 
+### What Redis has to remember, and for how long
+
+Because PostgreSQL remembers every event for good, Redis only needs enough to answer quickly:
+
+| In Redis | Kept until | If it is lost or expires |
+|---|---|---|
+| Waiting messages | The worker acknowledges them | **Real loss.** This is the only part that must survive |
+| "In flight" mark | The event is finished | A duplicate gets 202 instead of 409, and the worker drops it |
+| Cached answer of a finished event | **10 minutes** (`DONE_TTL`) | A duplicate gets 202 instead of 200, and the worker drops it |
+
+The 10 minutes is a memory setting, not a safety setting. Most repeats arrive within seconds or minutes. A later one costs one database lookup and nothing else.
+
+It also sets the limit. A finished event takes about 380 bytes for those 10 minutes, and new payments are refused once Redis passes 80% of its 512 MB. That allows roughly **1,800 finished events per second, without end**, which is about twice what the workers here can do. The first version kept answers for 24 hours. At full speed it would have refused new payments after about 21 minutes.
+
 ### Order comes from meaning, not from a sequence number
 
 The spec asks for a "sequence check" but defines no sequence number. A number per account would also be harmful: one lost event would block every later payment of that customer.
@@ -83,7 +97,7 @@ The spec's sample SQL would accept an entry of −100 and +99. In the example:
 
 - A deferred trigger checks at COMMIT that every entry has at least two legs and sums to zero.
 - A CHECK makes the sign agree with DEBIT or CREDIT, because the sample stores that fact twice.
-- Entries and postings cannot be updated or deleted. Mistakes are fixed by a reversing entry.
+- Entries and postings cannot be updated or deleted, and an old entry cannot get new legs, not even balanced ones. Mistakes are fixed by a reversing entry.
 - Amounts are whole cents in a `bigint`. They never pass through a floating-point number.
 
 ### No shared balance row
@@ -100,11 +114,14 @@ It also watches index *pages*, not only rows. The first version had counting-up 
 
 The worker writes a saga row in the payment's transaction. If the entry exists, so does its follow-up work, whoever dies.
 
-When the receipt fails for good, the saga alerts on-call, sets the CRM to `PENDING_RECONCILIATION` and files a DLQ item. The ledger entry **stays**. The customer did pay, and a failed PDF does not change that.
+When the receipt fails for good, the saga sets the CRM to `PENDING_RECONCILIATION`, alerts on-call and files a DLQ item. The rollback and the alert do not wait for each other, so one service being down cannot stop the other. The ledger entry **stays**. The customer did pay, and a failed PDF does not change that.
 
-Two details that are easy to miss:
+The CRM has one standing per *customer*, but sagas run per *payment*. So no saga writes what its own payment thinks. It asks PostgreSQL about all payments of that customer: one open problem means `PENDING_RECONCILIATION`. After writing, it asks again and corrects the CRM if the answer has changed meanwhile, because another saga may have written in between.
+
+Three details that are easy to miss:
 
 - If the *CRM* step times out, we still compensate. A timeout does not say whether the CRM applied the change.
+- An idempotency key means "ignore this if you have seen it". That is right for an e-mail. It is wrong for setting a status, because `ACTIVE` has to work a second time after a rollback and a replay. So e-mails and alerts carry a key, and status updates do not.
 - If compensation fails, it retries without limit. Giving up would leave a customer marked ACTIVE with nothing left to correct it.
 
 ## 5. "What if it dies here?"
@@ -119,7 +136,7 @@ Two details that are easy to miss:
 | Redis loses its data | The books are right, **but messages still in the buffer are gone** | `appendfsync always` makes this need a lost disk. A replica is the production answer |
 | PostgreSQL is down | Messages wait, the gateway still answers | Work resumes. An outage never sends messages to the DLQ |
 
-**The honest limit:** exactly-once *posting* is guaranteed, because it happens inside one database. Exactly-once *e-mail* is not. If the e-mail provider ignores the idempotency key and we crash at the wrong moment, a customer gets two.
+**The honest limit:** exactly-once *posting* is guaranteed, because it happens inside one database. Exactly-once *e-mail* is not. If the e-mail provider ignores the idempotency key and we crash at the wrong moment, a customer gets two. The CRM has a smaller gap: a request that we gave up on after 3 seconds could still arrive later and overwrite a newer one. Closing it needs a CRM that accepts version numbers.
 
 ## 6. Where the spec conflicts or leaves a gap
 
@@ -130,6 +147,8 @@ Two details that are easy to miss:
 | Verify before any parsing; partition by `account_id` | The account is inside the payload | Verify the raw bytes first, then parse |
 | Always 202; also 409 or a cached result for duplicates | Which layer answers? | New: 202. Working on it: 409. Finished: 200 with the stored result |
 | Redis lock for idempotency; recover using the PostgreSQL record | A lock cannot prove past work | PostgreSQL is the truth, Redis the shortcut |
+| Completed events return the cached result | For how long? | 10 minutes from Redis. After that a duplicate is accepted, recognised by PostgreSQL and dropped |
+| The saga sets the *account* to ACTIVE or back | One account has many payments | The standing is worked out from all of them |
 | "Payload matches" for a completed event | What if it does not match? | 422 and a DLQ item. The first version stays |
 | Malformed input gets 400; also goes to the DLQ | Two answers for one thing? | Broken encoding: 400, not kept. Valid signature but unusable content: 422 and kept. Unsigned: 401, never kept, so strangers cannot fill the DLQ |
 | Release the lock on a transient failure | A later event could overtake this one | Retry in place. The backlog grows and backpressure answers |
@@ -161,4 +180,20 @@ The tax logic follows the spec's wording. Whether that wording is right under th
 - **Secrets.** Keep them in a secret manager, with two valid keys per provider so they can be rotated.
 - **Audit log.** The hash chain shows edits, but someone with full database rights could rebuild all of it, or cut off its end. Copy the newest hash to write-once storage regularly.
 - **Operators.** The DLQ tool trusts the name it is given. Put it behind real sign-in.
+- **Alerts.** Prometheus works out when to alert, but nothing delivers it yet. Add Alertmanager and a pager or chat service.
 - **Still to add:** the OpenTelemetry exporter, real tax and location data, real object storage, dashboards, partial refunds, and cleaning up old rows.
+
+## 9. What the first version got wrong
+
+A review of the first version found faults that its own tests had missed. The balances were right in every run. The mistakes were in the work around them, and each one teaches something. Every row now has a test that failed before the fix.
+
+| What went wrong | Why | The lesson |
+|---|---|---|
+| Replaying a refused item could remove it from the operator's list | It was sent again first and closed second. The worker could refuse it in between | Check that nothing changed before you close something |
+| Redis would fill up and refuse new payments | Every answer was kept for 24 hours | Ask how much memory a day of success needs, not only a day of failure |
+| A good payment hid a bad one in the CRM | Each payment wrote a status that belongs to the customer | Work out shared state from all its sources |
+| After a replay, a strict CRM kept the old status | The same idempotency key was sent again. The stand-in CRM was more forgiving than a real one | Stand-ins must be as strict as the real thing |
+| With the alert service down, the CRM was not rolled back | The rollback came after the alert | Duties that do not depend on each other must not wait for each other |
+| `verify` missed deleted and changed rows | It only checked the rows that were there | Look for what is missing too, and compare with the original message |
+
+The tests had gaps as well. They signed messages with the function they were checking, so a wrong signature method would have passed. To close such gaps, eleven bugs were planted on purpose, one at a time, and the suite now catches each of them.
