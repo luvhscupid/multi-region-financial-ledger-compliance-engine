@@ -64,6 +64,7 @@ type stack struct {
 	gateway  string
 	fakes    string
 	run      string // makes IDs unique
+	secret   string
 	lastProc int
 }
 
@@ -89,7 +90,7 @@ func must(t *testing.T, err error) {
 func newStack(t *testing.T, env ...string) *stack {
 	t.Helper()
 	ctx := context.Background()
-	s := &stack{t: t, dbName: fmt.Sprintf("ledger_test_%d", rand.Uint32()), run: strconv.FormatUint(uint64(rand.Uint32()), 36)}
+	s := &stack{t: t, secret: "test-secret", dbName: fmt.Sprintf("ledger_test_%d", rand.Uint32()), run: strconv.FormatUint(uint64(rand.Uint32()), 36)}
 	admin, err := pgx.Connect(ctx, os.Getenv("TEST_DATABASE_URL"))
 	must(t, err)
 	s.admin = admin
@@ -203,7 +204,7 @@ func (s *stack) raw(body []byte, skew time.Duration, edit func(*http.Request)) *
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Provider", "acmepay")
 	req.Header.Set("X-Signature-Timestamp", ts)
-	req.Header.Set("X-Signature", sign("test-secret", ts, body))
+	req.Header.Set("X-Signature", sign(s.secret, ts, body))
 	if edit != nil {
 		edit(req)
 	}

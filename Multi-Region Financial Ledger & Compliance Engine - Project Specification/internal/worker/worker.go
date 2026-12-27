@@ -48,6 +48,10 @@ func (w *Worker) Run(ctx context.Context) {
 	var wg sync.WaitGroup
 	drop := func(p int) { owned[p].stop(); delete(owned, p) }
 
+	for p := range w.Queue.Partitions { // so a graph shows zero, not "no data"
+		obs.LockContention.WithLabelValues(strconv.Itoa(p))
+	}
+
 	for ctx.Err() == nil {
 		live, err := w.Queue.LiveWorkers(ctx, w.ID)
 		if err == nil {

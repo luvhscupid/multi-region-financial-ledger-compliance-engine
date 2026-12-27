@@ -6,9 +6,9 @@ up() { docker compose up -d --build --wait; }
 cli() { docker compose run --rm --no-deps -T cli "$@"; }
 
 case "${1:-help}" in
-  up)    up; echo "gateway http://localhost:8080   prometheus http://localhost:9090" ;;
+  up)    up; echo "gateway http://localhost:8080   dashboard http://localhost:3000" ;;
   demo)  up; cli demo ;;
-  test)  docker compose run --rm --build tests ;;
+  test)  up; docker compose run --rm --build tests ;;
   bench) up; shift; cli bench "$@" ;;
   dlq | verify | send) cli "$@" ;;
   down)  docker compose --profile tools down -v ;;   # also deletes the demo data
