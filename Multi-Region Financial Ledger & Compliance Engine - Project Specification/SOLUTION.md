@@ -63,9 +63,9 @@ One Lua script does both. This works only because both keys share a `{pN}` hash 
 
 The streams are spread over three Redis nodes, and each node has a copy that takes over if it dies. Redis copies messages *after* it has answered. So a node could say yes, die, and take the message with it.
 
-The gateway therefore asks Redis `WAIT 1` after every write: has a second node got this? Only then does it send the 202. Without that confirmation within 0.4 s it tries again for up to a second, and then answers **503**, which tells the provider to send the event again. That is safe, because a repeat is recognised.
+The gateway therefore asks Redis `WAIT 1` after every write: has a second node got this? Only then does it send the 202. Without that confirmation within 0.4 s it answers **503**, which tells the provider to send the event again. It tries again itself, for up to a second, only when it cannot reach the main node at all. That is safe, because a repeat is recognised.
 
-The choice has a price. When a node dies, its third of the accounts gets 503. First that lasts about 3.5 s, until the copy has taken over, and then until a second copy exists again. In the test the node came back after 8 s, and the 503s ended with it. If it never came back, that third would keep getting 503. The other choice is to accept messages that exist only once. For a payment system, "please send that again" is better than a promise that may not hold.
+The choice has a price. When a main node dies, its accounts get 503. First that lasts about 3.5 s, until the copy has taken over, and then until a second copy exists again. Losing only a *copy* costs the same: the main node still works, but nobody can confirm. So any one of the six nodes can stop part of the accounts. How large a part depends on the node, because sixteen partitions do not divide by three. It holds four to seven of them, so up to about 44 in 100 accounts. In the test the node came back after 8 s, and the 503s ended with it. If it never came back, those accounts would keep getting 503. A second copy of each main node would remove this price. The other choice is to accept messages that exist only once. For a payment system, "please send that again" is better than a promise that may not hold.
 
 What `WAIT` does not give: it is a check, not an agreement between nodes as in Kafka or Raft. If a node and its copy are lost together, disks included, messages that were still waiting are lost. The books stay right, and the provider's own records are then the only way to find what is missing.
 
@@ -149,7 +149,7 @@ Three details that are easy to miss:
 | Worker, before COMMIT | PostgreSQL rolls back, message not acknowledged | The next owner applies it |
 | **Worker, after COMMIT, before ACK** | Posting exists, message not acknowledged | The next owner finds the row, skips the posting and acknowledges. The saga row is already there |
 | Saga runner, after the call, before saving | The step may run twice | The same `Idempotency-Key` is sent again |
-| **One Redis node**, after a 202 | Every message with a 202 is on its copy too | The copy takes over after about 3.5 s. Until a second copy exists again, that third of the accounts gets 503 |
+| **One Redis node**, after a 202 | Every message with a 202 is on its copy too | The copy takes over after about 3.5 s. Until a second copy exists again, the accounts on that node get 503. The same happens when only the copy is lost |
 | A Redis node and its copy, with their disks | The books are right, **but messages still waiting there are gone** | Only the provider can send them again. Keep the two in different buildings, and compare with the provider's records |
 | Receipt storage, after storing, before answering | The file exists, we saw only a timeout | The same file is written again under the same name |
 | Trace collector | Nothing about the payments changes | Traces are thrown away until it is back |
@@ -194,9 +194,12 @@ The tax logic follows the spec's wording. Whether that wording is right under th
 ## 8. From this example to production
 
 - **Regions.** Give every account one home region that does all its writes, and copy to other regions for reading and disaster recovery. Two regions writing to one account would need agreement between them on every payment. A gateway in the wrong region forwards the event. Data-residency law may choose the home region for you.
-- **Redis.** The cluster runs here on one machine. In production the six nodes belong on different machines, with each copy in another zone than its original. If messages must survive the loss of two nodes at once, use Kafka with `acks=all` and three copies.
+- **Redis.** The cluster runs here on one machine. In production the six nodes belong on different machines, with each copy in another zone than its original. Give each main node two copies, so that losing one node stops nobody, and let a stopped node start again by itself: the compose file here does not. If messages must survive the loss of two nodes at once, use Kafka with `acks=all` and three copies.
 - **Throughput.** Follow-up work and postings share four CPUs here, and at a steady 250 payments/s the receipts fall behind while the postings keep up. Add a graph and an alert for the age of the oldest waiting saga. First give the saga runners their own processes and machines, then add worker CPU and partitions, then batch several events of a partition into one transaction, then split accounts across databases.
 - **Receipts.** The code speaks S3, so real S3 needs another address and real credentials. LocalStack only imitates it.
+- **Health check.** `/healthz` asks one Redis node, without a time limit. In a review with one frozen node it took up to 8.6 s, and a load balancer could then switch off a gateway that still serves the other accounts. Give it a short limit, and call the gateway healthy as long as one node answers.
+- **"In flight" marks.** Every repeat of an event renews its mark, so a mark can outlive its 24 hours. Only the answer to the provider is affected (409 instead of 200), not the money.
+- **Dashboard.** The graph of answers does not explain 503, and the 50 ms line is out of view while everything is fast.
 - **Secrets.** Keep them in a secret manager, with two valid keys per provider so they can be rotated.
 - **Audit log.** The hash chain shows edits, but someone with full database rights could rebuild all of it, or cut off its end. Copy the newest hash to write-once storage regularly.
 - **Operators.** The DLQ tool trusts the name it is given. Put it behind real sign-in.

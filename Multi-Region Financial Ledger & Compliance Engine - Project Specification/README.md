@@ -64,7 +64,7 @@ Everything ran on one virtual machine with 4 vCPUs (Intel Xeon, 2.30 GHz), 15 GB
 
 | Spec requirement | Result here |
 |---|---|
-| 202 in under 50 ms at p99 | **7 to 11 ms** at 500 requests/s and **16 to 21 ms** at 1,500 requests/s (12 s runs). Every write is flushed to disk and confirmed by a second Redis node before the answer. With one Redis node and no confirmation it was 3.9 and 6.0 ms |
+| 202 in under 50 ms at p99 | **7 to 11 ms** at 500 requests/s and **16 to 21 ms** at 1,500 requests/s (12 s runs). Every write is flushed to disk and confirmed by a second Redis node before the answer. A separate review run got 12 to 15 ms and 27 ms. With one Redis node and no confirmation it was 3.9 and 6.0 ms |
 | 5,000 duplicates, 50 threads, within 2 s | Sent in about **0.25 s**: one 202, and 4,999 answers of 409 or a cached 200. One posting |
 | SIGKILL after COMMIT, before ACK | One posting, one notification. A surviving worker finished in **5.1 s**, and up to 5 s of that is the dead worker's lease running out |
 | CRM hangs, cut off at 3,000 ms | First call cut off at about 3.2 s, counted from before the first payment was sent. Meanwhile 40 payments were posted in about 0.4 s, and the breaker opened after 8 to 10 CRM calls |
@@ -72,7 +72,7 @@ Everything ran on one virtual machine with 4 vCPUs (Intel Xeon, 2.30 GHz), 15 GB
 
 Also tested, though the spec does not ask for it: about 4,400 shuffled deliveries of 2,200 events while a random worker was killed with `kill -9` every second (6 kills). Every balance was exact.
 
-**A Redis node dies in the middle of a burst:** about 5,400 events got a 202 and **none was lost**. For about 7 s, that node's third of the accounts got 503, "please send it again": first until the copy took over (3.5 s), then until a second copy existed again.
+**A Redis node dies in the middle of a burst:** about 5,400 events got a 202 and **none was lost**. For about 7 s, that node's accounts got 503, "please send it again": first until the copy took over (3.5 s), then until a second copy existed again. Losing only a copy has the same price: its accounts get 503 until it is back.
 
 **Redis memory:** in a 14-minute run at 500 events/s it stopped growing after about 11 minutes, at 118 MB over the three main nodes. The fullest node held 51 MB of its 200 MB. SOLUTION.md explains what it has to remember.
 
@@ -91,7 +91,7 @@ From a clean copy, the full suite (53 tests) passed 4 times out of 4. The end-to
 | Spec item | State |
 |---|---|
 | **1** HMAC, 300 s window, UTF-8 and content-type checks | Built and tested |
-| **1** Durable, partitioned buffer | Built on Redis Streams, on a **cluster of six nodes** (three, each with a copy). A 202 is sent only after the copy has the message too. Tested by killing a node in a burst |
+| **1** Durable, partitioned buffer | Built on Redis Streams, on a **cluster of six nodes** (three, each with a copy). A 202 is sent only after the copy has the message too. Tested by killing a node in a burst. A killed node is **not started again by itself** in this setup |
 | **1** Rate limit, shedding, dynamic `Retry-After` | Built and tested, including refusing new payments when Redis is above 80% of its memory limit |
 | **2** Idempotency, hold buffer (15 min), causal replay, manual queue | Built and tested. Tests shorten the 15 minutes to 1.5 seconds |
 | **3** Double entry under SERIALIZABLE | Built and tested, enforced by the database |
@@ -101,6 +101,6 @@ From a clean copy, the full suite (53 tests) passed 4 times out of 4. The end-to
 | **4** Four chaos scenarios | Built and passing |
 | **5** One-command compose file | Built and run, with a Redis Cluster and with LocalStack for the receipts. **All on one machine**, so it shows how a lost node is handled, not a lost machine. LocalStack is fixed at 4.14.0, the last version found that starts without an account. It gets no more updates and forgets its files on a restart |
 | **5** DLQ tool | Command line built and tested. No web dashboard |
-| **5** Metrics and alerts | Built. Prometheus loads the rules and scrapes all targets. A Grafana dashboard shows them, and a test fails if one of its graphs has no data. **Nothing delivers an alert** to a person yet |
+| **5** Metrics and alerts | Built. Prometheus loads the rules and scrapes all targets. A Grafana dashboard shows them, and a test fails if one of its graphs has no data. **Nothing delivers an alert** to a person yet. The smaller known limits are in [SOLUTION.md](SOLUTION.md#8-from-this-example-to-production) |
 | **5** Tracing | Built with OpenTelemetry and Jaeger: one payment is one trace, tested. Traces hold no customer data. **1 in 10 is recorded**, except those from `demo` and `send`. Traces are kept in memory only |
 | Multi-region | **Design only**, see SOLUTION.md |
