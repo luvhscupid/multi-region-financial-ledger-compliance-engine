@@ -1,0 +1,18 @@
+groups:
+  - name: ledger
+    rules:
+      - alert: WebhookP99TooSlow
+        expr: histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket{path="/v1/webhooks"}[5m]))) > 0.050
+        for: 5m
+        annotations: { summary: "Webhook p99 is above 50 ms" }
+      - alert: DLQGrowing
+        expr: max by (queue) (dlq_message_count) > 0 and max by (queue) (delta(dlq_message_count[10m])) > 10
+        annotations: { summary: "{{ $labels.queue }} grew by more than 10 in 10 minutes" }
+      - alert: CompensationFailing
+        expr: sum(rate(saga_compensation_failures_total[5m])) > 0
+        for: 5m
+        annotations: { summary: "A rollback has been failing for 5 minutes" }
+      - alert: LedgerContention
+        expr: sum(rate(ledger_lock_contention_total[5m])) / sum(rate(ledger_events_total[5m])) > 0.2
+        for: 10m
+        annotations: { summary: "More than one retry per five events" }

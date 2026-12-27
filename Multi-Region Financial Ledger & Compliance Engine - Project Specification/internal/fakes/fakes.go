@@ -1,0 +1,84 @@
+// Package fakes stands in for the outside world: CRM, object storage,
+// notifications and on-call alerts, each with a switch to make it misbehave.
+package fakes
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"sync"
+	"time"
+)
+
+type State struct {
+	Standing      map[string]string `json:"standing"`      // CRM: account -> standing
+	Objects       map[string]int    `json:"objects"`       // storage: key -> bytes
+	Notifications map[string]int    `json:"notifications"` // payment -> messages sent
+	Alerts        map[string]int    `json:"alerts"`        // payment -> alerts raised
+	Traces        map[string]string `json:"traces"`        // request path -> last traceparent
+	Calls         map[string]int    `json:"calls"`         // service -> calls that arrived
+}
+
+func Handler() http.Handler {
+	var mu sync.Mutex
+	st := State{map[string]string{}, map[string]int{}, map[string]int{}, map[string]int{}, map[string]string{}, map[string]int{}}
+	faults := map[string]string{} // service -> "hang" | "fail"
+	seen := map[string]bool{}
+
+	// do applies the fault, then runs fn once per Idempotency-Key.
+	do := func(service string, fn func(r *http.Request, body []byte)) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+			mu.Lock()
+			fault := faults[service]
+			st.Calls[service]++
+			mu.Unlock()
+			switch fault {
+			case "hang":
+				select {
+				case <-time.After(35 * time.Second):
+				case <-r.Context().Done():
+				}
+				return
+			case "fail":
+				http.Error(w, "simulated failure", 500)
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			st.Traces[r.URL.Path] = r.Header.Get("traceparent")
+			key := r.Header.Get("Idempotency-Key")
+			// PUTs carry the whole new value, so repeating one is harmless.
+			if r.Method == "PUT" || !seen[key] {
+				seen[key] = true
+				fn(r, body)
+			}
+		}
+	}
+	field := func(b []byte, name string) string {
+		var m map[string]string
+		json.Unmarshal(b, &m)
+		return m[name]
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("PUT /crm/accounts/{id}", do("crm", func(r *http.Request, b []byte) { st.Standing[r.PathValue("id")] = field(b, "standing") }))
+	mux.HandleFunc("PUT /objects/{key...}", do("objects", func(r *http.Request, b []byte) { st.Objects[r.PathValue("key")] = len(b) }))
+	mux.HandleFunc("POST /notify", do("notify", func(r *http.Request, b []byte) { st.Notifications[field(b, "payment_id")]++ }))
+	mux.HandleFunc("POST /alerts", do("oncall", func(r *http.Request, b []byte) { st.Alerts[field(b, "payment_id")]++ }))
+	mux.HandleFunc("POST /faults", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		clear(faults)
+		if err := json.NewDecoder(r.Body).Decode(&faults); err != nil {
+			http.Error(w, err.Error(), 400)
+		}
+	})
+	mux.HandleFunc("GET /state", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		json.NewEncoder(w).Encode(st)
+	})
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {})
+	return mux
+}
